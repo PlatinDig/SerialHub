@@ -1,5 +1,9 @@
 # СериалХаб
 
+[![Docker Image Version](https://img.shields.io/docker/v/platondig/serialhub?sort=semver&label=Docker%20Hub)](https://hub.docker.com/r/platondig/serialhub)
+[![Docker Pulls](https://img.shields.io/docker/pulls/platondig/serialhub)](https://hub.docker.com/r/platondig/serialhub)
+![Platforms](https://img.shields.io/badge/platform-linux%2Famd64%20%7C%20linux%2Farm64-blue)
+
 Веб-приложение для поиска российских сериалов, скачивания раздач через qBittorrent
 и автоматической докачки новых серий — чтобы свежие эпизоды сами появлялись в
 библиотеке Jellyfin.
@@ -16,12 +20,27 @@
 
 ## Быстрый старт
 
-### Вариант 1: Docker Compose (рекомендуется)
+### Вариант 1: Docker (рекомендуется)
+
+Готовый образ для `linux/amd64` и `linux/arm64` (Apple Silicon, Raspberry Pi, ARM-серверы):
+**[hub.docker.com/r/platondig/serialhub](https://hub.docker.com/r/platondig/serialhub)**.
 
 ```bash
+# Из исходников через Docker Compose
 cp .env.example .env       # при желании заполните TMDB_API_KEY, QBITTORRENT_* и др.
 docker compose up -d --build
+
+# Или готовый образ одной командой
+docker run -d --name serialhub --restart unless-stopped \
+  -p 8088:8000 -v ./data:/data \
+  --add-host=host.docker.internal:host-gateway \
+  -e QBITTORRENT_URL=http://host.docker.internal:8080 \
+  -e TMDB_API_KEY= \
+  platondig/serialhub:latest
 ```
+
+Теги образа: `1.0.0`, `latest`. Обновление: `docker compose pull && docker compose up -d`
+(или `docker pull platondig/serialhub:latest` и пересоздать контейнер).
 
 Откройте <http://localhost:8088>. База данных хранится в `./data/serialhub.db`.
 Остальные настройки (qBittorrent, TMDB, источники, мониторинг) удобно задать

@@ -66,6 +66,8 @@ class Database:
                     title TEXT NOT NULL,
                     original_title TEXT,
                     tmdb_id INTEGER,
+                    kinopoisk_id INTEGER,
+                    metadata_source TEXT NOT NULL DEFAULT 'tmdb',
                     year INTEGER,
                     poster_path TEXT,
                     search_query TEXT NOT NULL,
@@ -124,6 +126,24 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at DESC);
                 """
             )
+            # Lightweight migrations for databases created by older versions.
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(subscriptions)").fetchall()}
+            if "kinopoisk_id" not in columns:
+                conn.execute("ALTER TABLE subscriptions ADD COLUMN kinopoisk_id INTEGER")
+            if "metadata_source" not in columns:
+                conn.execute(
+                    "ALTER TABLE subscriptions ADD COLUMN metadata_source TEXT NOT NULL DEFAULT 'tmdb'"
+                )
+            conn.execute(
+                "UPDATE subscriptions SET metadata_source = 'kinopoisk' "
+                "WHERE kinopoisk_id IS NOT NULL AND metadata_source = 'tmdb'"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_subscriptions_tmdb ON subscriptions(tmdb_id)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_subscriptions_kp ON subscriptions(kinopoisk_id)"
+            )
 
     # ---------- settings ----------
 
@@ -174,6 +194,8 @@ class Database:
             "title": data["title"],
             "original_title": data.get("original_title"),
             "tmdb_id": data.get("tmdb_id"),
+            "kinopoisk_id": data.get("kinopoisk_id"),
+            "metadata_source": data.get("metadata_source") or "tmdb",
             "year": data.get("year"),
             "poster_path": data.get("poster_path"),
             "search_query": data.get("search_query") or data["title"],
@@ -214,6 +236,8 @@ class Database:
             "title",
             "original_title",
             "tmdb_id",
+            "kinopoisk_id",
+            "metadata_source",
             "year",
             "poster_path",
             "search_query",

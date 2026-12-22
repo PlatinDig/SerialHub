@@ -1,4 +1,4 @@
-/* СериалХаб — каталог российских сериалов (TMDB) и поиск раздач */
+/* СериалХаб — каталог российских сериалов (TMDB / Кинопоиск) и поиск раздач */
 
 import {
   api,
@@ -19,6 +19,7 @@ import { openSubscribeModal } from "./subscribe.js";
 
 const catalogState = {
   tab: "series",
+  source: null,
   query: "",
   sort: "popular",
   page: 1,
@@ -27,6 +28,8 @@ const catalogState = {
   error: null,
   reqId: 0,
 };
+
+const PROVIDER_LABELS = { tmdb: "TMDB", kinopoisk: "Кинопоиск" };
 
 const torrentState = {
   query: "",
@@ -46,10 +49,47 @@ const SUGGESTIONS = ["Мажор", "Хирург", "Первый отдел", "�
 /* Helpers                                                                 */
 /* ---------------------------------------------------------------------- */
 
+function providerConfigured(source) {
+  return Boolean(state.status?.[source]?.configured);
+}
+
+function configuredSources() {
+  return ["tmdb", "kinopoisk"].filter((source) => providerConfigured(source));
+}
+
+function activeSource() {
+  const configured = configuredSources();
+  if (catalogState.source && configured.includes(catalogState.source)) return catalogState.source;
+  const preferred = state.status?.metadata?.provider;
+  const fallback = configured.includes(preferred) ? preferred : configured[0] || null;
+  catalogState.source = fallback;
+  return fallback;
+}
+
+function providerLabel(source = catalogState.source) {
+  return PROVIDER_LABELS[source] || "TMDB";
+}
+
+function subSource(sub) {
+  if (sub.metadata_source === "kinopoisk" || sub.metadata_source === "tmdb") return sub.metadata_source;
+  return sub.kinopoisk_id && !sub.tmdb_id ? "kinopoisk" : "tmdb";
+}
+
+function subSourceId(sub, source = subSource(sub)) {
+  return source === "kinopoisk" ? sub.kinopoisk_id : sub.tmdb_id;
+}
+
+function itemSourceId(item) {
+  const source = item.source || "tmdb";
+  return source === "kinopoisk" ? (item.source_id ?? item.kinopoisk_id) : (item.source_id ?? item.tmdb_id);
+}
+
 function trackedMap() {
   const map = new Map();
   for (const sub of state.subscriptions?.items || []) {
-    if (sub.tmdb_id) map.set(Number(sub.tmdb_id), sub);
+    const source = subSource(sub);
+    const id = subSourceId(sub, source);
+    if (id) map.set(`${source}:${Number(id)}`, sub);
   }
   return map;
 }
@@ -163,21 +203,36 @@ async function renderCatalog(root, params) {
 /* ---------- series tab ---------- */
 
 function renderSeries(root, cleanups) {
-  const tmdbReady = Boolean(state.status?.tmdb?.configured);
+  const sources = configuredSources();
+  const source = activeSource();
+  const label = providerLabel(source);
+  const tabLabel = sources.length ? `Сериалы ${label}` : "Сериалы";
+
+  const sourceSwitch = sources.length > 1
+    ? `<div class="source-switch" role="group" aria-label="Источник метаданных">
+        ${sources
+          .map(
+            (key) =>
+              `<button class="btn btn-sm ${key === source ? "btn-primary" : "btn-ghost"}" type="button" data-catalog-source="${key}" aria-pressed="${key === source}">${icon(key === "kinopoisk" ? "film" : "tv")} ${PROVIDER_LABELS[key]}</button>`
+          )
+          .join("")}
+      </div>`
+    : "";
 
   root.innerHTML = `
     <div class="page-head">
       <div>
         <div class="eyebrow">Каталог</div>
         <h1>Российские сериалы</h1>
-        <p>Найдите сериал в базе TMDB, посмотрите сезоны, даты выхода серий и раздачи на трекерах — и добавьте его в отслеживание.</p>
+        <p>Найдите сериал в базе TMDB или Кинопоиска, посмотрите сезоны, даты выхода серий и раздачи на трекерах — и добавьте его в отслеживание.</p>
       </div>
     </div>
     <div class="catalog-bar">
       <div class="tabs" role="tablist">
-        <button class="tab active" type="button" data-catalog-tab="series">${icon("tv")} Сериалы TMDB</button>
+        <button class="tab active" type="button" data-catalog-tab="series">${icon("tv")} <span data-series-tab-label>${esc(tabLabel)}</span></button>
         <button class="tab" type="button" data-catalog-tab="torrents">${icon("magnet")} Поиск раздач</button>
       </div>
+      ${sourceSwitch}
     </div>
     <div data-series-panel></div>`;
 
@@ -187,12 +242,12 @@ function renderSeries(root, cleanups) {
 
   const panel = root.querySelector("[data-series-panel]");
 
-  if (!tmdbReady) {
+  if (!sources.length) {
     panel.innerHTML = `
       <div class="empty" style="padding:56px 24px">
         <div class="empty-icon">${icon("key")}</div>
-        <h3>Для каталога нужен API-ключ TMDB</h3>
-        <p>Без ключа СериалХаб не может загрузить постеры, описания и даты выхода серий. Добавьте бесплатный ключ TMDB в настройках — или начните с поиска раздач, он работает сразу.</p>
+        <h3>Для каталога нужен API-ключ TMDB или Кинопоиска</h3>
+        <p>Без ключа СериалХаб не может загрузить постеры, описания и даты выхода серий. Добавьте бесплатный ключ TMDB или токен Кинопоиска в настройках — или начните с поиска раздач, он работает сразу.</p>
         <div class="form-actions" style="justify-content:center">
           <a class="btn btn-primary" href="#/settings">${icon("key")} Открыть настройки</a>
           <button class="btn" type="button" data-open-torrents>${icon("magnet")} Искать раздачи</button>
@@ -206,6 +261,7 @@ function renderSeries(root, cleanups) {
 
   let { data, loading, error } = catalogState;
   if (data && data.sort !== catalogState.sort) data = null;
+  if (data && (data.source || "tmdb") !== source) data = null;
   if (data && data.query !== undefined && (data.query || "") !== catalogState.query.trim()) data = null;
 
   panel.innerHTML = `
@@ -233,7 +289,7 @@ function renderSeries(root, cleanups) {
 
   const rerenderCards = () => {
     if (!catalogState.data) return;
-    results.innerHTML = cardsHtml(catalogState.data.results || []);
+    results.innerHTML = cardsHtml(catalogState.data.results || [], catalogState.data.source);
   };
 
   const unbindCreated = on("subscription-created", rerenderCards);
@@ -250,7 +306,12 @@ function renderSeries(root, cleanups) {
     renderSeriesResults(results, pagination, { loading: true, query: catalogState.query });
     try {
       const res = await api("/series/search", {
-        query: { q: catalogState.query.trim(), page: catalogState.page, sort: catalogState.sort },
+        query: {
+          q: catalogState.query.trim(),
+          page: catalogState.page,
+          sort: catalogState.sort,
+          source: catalogState.source,
+        },
       });
       if (reqId !== catalogState.reqId) return;
       catalogState.data = res;
@@ -291,9 +352,29 @@ function renderSeries(root, cleanups) {
     doSearch({ resetScroll: true });
   });
 
+  root.querySelectorAll("[data-catalog-source]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const next = btn.dataset.catalogSource;
+      if (!next || next === catalogState.source) return;
+      catalogState.source = next;
+      catalogState.page = 1;
+      catalogState.data = null;
+      const tabText = root.querySelector("[data-series-tab-label]");
+      if (tabText) tabText.textContent = `Сериалы ${providerLabel(next)}`;
+      root.querySelectorAll("[data-catalog-source]").forEach((other) => {
+        const active = other.dataset.catalogSource === next;
+        other.classList.toggle("btn-primary", active);
+        other.classList.toggle("btn-ghost", !active);
+        other.setAttribute("aria-pressed", String(active));
+      });
+      renderSeriesResults(results, pagination, { loading: true, query: catalogState.query });
+      doSearch({ resetScroll: true });
+    });
+  });
+
   results.addEventListener("click", (event) => {
     const card = event.target.closest("[data-series-id]");
-    if (card) openSeriesDetail(Number(card.dataset.seriesId));
+    if (card) openSeriesDetail(Number(card.dataset.seriesId), card.dataset.seriesSource || "tmdb");
   });
   pagination.addEventListener("click", (event) => {
     const btn = event.target.closest("[data-page]");
@@ -315,23 +396,26 @@ function renderSeries(root, cleanups) {
   };
 }
 
-function cardsHtml(items) {
+function cardsHtml(items, source = null) {
   const tracked = trackedMap();
   if (!items.length) {
+    const label = source ? providerLabel(source) : "Источник";
     return `
       <div class="empty">
         <div class="empty-icon">${icon("search")}</div>
         <h3>Ничего не нашлось</h3>
-        <p>TMDB не нашёл российских сериалов по этому запросу. Попробуйте другое название или поиск по раздачам.</p>
+        <p>${esc(label)} не нашёл российских сериалов по этому запросу. Попробуйте другое название или поиск по раздачам.</p>
       </div>`;
   }
   return `<div class="series-grid">${items
     .map((item) => {
-      const sub = tracked.get(Number(item.tmdb_id));
+      const sourceKey = item.source || "tmdb";
+      const seriesId = itemSourceId(item);
+      const sub = tracked.get(`${sourceKey}:${Number(seriesId)}`);
       const rating = Number(item.vote_average || 0);
       const meta = [item.year || "год неизвестен", item.origin_country?.includes("RU") ? "Россия" : ""].filter(Boolean).join(" · ");
       return `
-        <button class="series-card" type="button" data-series-id="${Number(item.tmdb_id)}" aria-label="${esc(item.title)}">
+        <button class="series-card" type="button" data-series-id="${Number(seriesId)}" data-series-source="${esc(sourceKey)}" aria-label="${esc(item.title)}">
           <div class="poster">
             ${posterHtml(item.poster_path, item.title)}
             <div class="poster-badges">
@@ -366,15 +450,17 @@ function renderSeriesResults(results, pagination, { loading, data, error, query 
   }
   if (!data) return;
   const items = data.results || [];
+  const label = data.provider_label || providerLabel(data.source);
+  const foundLabel = data.source === "kinopoisk" ? "Найдено в Кинопоиске" : `Найдено в ${label}`;
   const filteredNote = data.filtered_russian
     ? ` · показаны только российские сериалы`
     : "";
   results.innerHTML = `
     <div class="results-head">
-      <span>${data.filtered_russian ? "Найдено в TMDB" : "Популярные российские сериалы"}: <strong>${items.length}</strong> на странице${filteredNote}</span>
+      <span>${data.filtered_russian ? foundLabel : "Популярные российские сериалы"}: <strong>${items.length}</strong> на странице${filteredNote}</span>
       ${data.total_pages > 1 ? `<span>Страница ${data.page} из ${data.total_pages}</span>` : ""}
     </div>
-    ${cardsHtml(items)}`;
+    ${cardsHtml(items, data.source)}`;
 
   if (data.total_pages > 1) {
     pagination.hidden = false;
@@ -404,7 +490,7 @@ function renderTorrents(root, cleanups) {
 
     <div class="panel" style="padding:18px;margin-bottom:20px">
       <div class="tabs" role="tablist" style="margin-bottom:16px">
-        <button class="tab" type="button" data-catalog-tab="series">${icon("tv")} Сериалы TMDB</button>
+        <button class="tab" type="button" data-catalog-tab="series">${icon("tv")} ${esc(configuredSources().length ? `Сериалы ${providerLabel(activeSource())}` : "Сериалы")}</button>
         <button class="tab active" type="button" data-catalog-tab="torrents">${icon("magnet")} Поиск раздач</button>
       </div>
       <form class="torrent-search-bar" data-torrent-form role="search">

@@ -11,15 +11,17 @@ export function registerSettings(register) {
   });
 }
 
-const SECRET_FIELDS = ["qbittorrent_password", "tmdb_api_key", "prowlarr_api_key"];
+const SECRET_FIELDS = ["qbittorrent_password", "tmdb_api_key", "kinopoisk_api_key", "prowlarr_api_key"];
 const SECRET_PLACEHOLDERS = {
   qbittorrent_password: "Пароль WebUI qBittorrent",
   tmdb_api_key: "API-ключ v3 или Read Access Token v4",
+  kinopoisk_api_key: "Токен из dashboard.poiskkino.dev",
   prowlarr_api_key: "API-ключ Prowlarr",
 };
 const TEST_SERVICES = [
   { key: "qbittorrent", label: "Проверить qBittorrent" },
   { key: "tmdb", label: "Проверить TMDB" },
+  { key: "kinopoisk", label: "Проверить Кинопоиск" },
   { key: "rutor", label: "Проверить Rutor" },
   { key: "prowlarr", label: "Проверить Prowlarr" },
 ];
@@ -48,6 +50,23 @@ function textField({ name, label, value = "", placeholder = "", hint = "", type 
     </div>`;
 }
 
+function selectField({ name, label, value = "", options = [], hint = "", span = false }) {
+  const id = `set-${name}`;
+  return `
+    <div class="field ${span ? "span-2" : ""}">
+      <label class="field-label" for="${id}"><span>${esc(label)}</span></label>
+      <select class="select" id="${id}" name="${name}">
+        ${options
+          .map(
+            (opt) =>
+              `<option value="${esc(opt.value)}" ${String(opt.value) === String(value) ? "selected" : ""}>${esc(opt.label)}</option>`
+          )
+          .join("")}
+      </select>
+      ${hint ? `<div class="field-hint">${hint}</div>` : ""}
+    </div>`;
+}
+
 function switchField({ name, label, text, checked }) {
   return `
     <label class="switch">
@@ -70,8 +89,12 @@ function testRow(service, label) {
 function asideHtml(status) {
   const qbit = status?.qbittorrent || {};
   const tmdb = status?.tmdb || {};
+  const kinopoisk = status?.kinopoisk || {};
+  const meta = status?.metadata || {};
   const prowlarr = status?.prowlarr || {};
   const monitor = status?.monitor || {};
+  const tmdbActive = meta.provider === "tmdb" && tmdb.configured;
+  const kinopoiskActive = meta.provider === "kinopoisk" && kinopoisk.configured;
   const badge = (ok, okText, failText) =>
     ok
       ? `<span class="badge badge-green">${icon("check")} ${esc(okText)}</span>`
@@ -85,7 +108,8 @@ function asideHtml(status) {
       </div>
       <div class="aside-list">
         <div class="aside-status-row"><span>qBittorrent</span><strong>${qbit.ok ? badge(true, qbit.version || "на связи", "") : badge(false, "", "нет связи")}</strong></div>
-        <div class="aside-status-row"><span>TMDB</span><strong>${badge(Boolean(tmdb.configured), "ключ задан", "нет ключа")}</strong></div>
+        <div class="aside-status-row"><span>TMDB</span><strong>${badge(Boolean(tmdb.configured), tmdbActive ? "основной" : "ключ задан", "нет ключа")}</strong></div>
+        <div class="aside-status-row"><span>Кинопоиск</span><strong>${badge(Boolean(kinopoisk.configured), kinopoiskActive ? "основной" : "ключ задан", "нет ключа")}</strong></div>
         <div class="aside-status-row"><span>Rutor</span><strong>${badge(true, "встроен", "")}</strong></div>
         <div class="aside-status-row"><span>Prowlarr</span><strong>${prowlarr.configured ? badge(true, "подключён", "") : `<span class="badge">не настроен</span>`}</strong></div>
         <div class="aside-status-row"><span>Автопроверки</span><strong>${badge(Boolean(monitor.enabled), `каждые ${Number(monitor.interval_minutes || 30)} мин`, "выключены")}</strong></div>
@@ -98,6 +122,7 @@ function asideHtml(status) {
         <div class="aside-tip"><strong>qBittorrent.</strong> Включите WebUI: «Настройки → Веб-интерфейс». Если СериалХаб запущен в Docker, адрес локального qBittorrent — <code>http://host.docker.internal:8080</code>, а не <code>localhost</code>.</div>
         <div class="aside-tip"><strong>Jellyfin.</strong> Укажите в qBittorrent папку сохранения, которую видит Jellyfin, и добавьте её как библиотеку «Сериалы». Новые файлы появятся после обновления библиотеки.</div>
         <div class="aside-tip"><strong>TMDB.</strong> Бесплатный ключ выдаётся в личном кабинете <a class="link" href="https://www.themoviedb.org/settings/api" target="_blank" rel="noopener noreferrer">themoviedb.org → API</a>. Подойдёт ключ v3 или токен v4.</div>
+        <div class="aside-tip"><strong>Кинопоиск.</strong> Альтернативный источник метаданных. Токен выдаётся в <a class="link" href="https://dashboard.poiskkino.dev" target="_blank" rel="noopener noreferrer">dashboard.poiskkino.dev</a>; запросы идут через API <code>api.poiskkino.dev</code>.</div>
         <div class="aside-tip"><strong>Prowlarr.</strong> Необязателен: если он у вас есть, СериалХаб будет искать раздачи и через него, объединяя результаты с Rutor.</div>
       </div>
     </section>`;
@@ -118,6 +143,7 @@ async function renderSettings(root) {
 
   const qbitSet = Boolean(values.qbittorrent_password_set);
   const tmdbSet = Boolean(values.tmdb_api_key_set);
+  const kinopoiskSet = Boolean(values.kinopoisk_api_key_set);
   const prowlarrSet = Boolean(values.prowlarr_api_key_set);
 
   root.innerHTML = `
@@ -125,7 +151,7 @@ async function renderSettings(root) {
       <div>
         <div class="eyebrow">Система</div>
         <h1>Настройки</h1>
-        <p>Подключение qBittorrent, ключ TMDB, источники раздач и расписание мониторинга. Пароли и ключи хранятся локально и не показываются после сохранения.</p>
+        <p>Подключение qBittorrent, источники метаданных (TMDB и Кинопоиск), источники раздач и расписание мониторинга. Пароли и ключи хранятся локально и не показываются после сохранения.</p>
       </div>
     </div>
 
@@ -155,6 +181,19 @@ async function renderSettings(root) {
 
         <section class="panel" style="margin-top:18px">
           <div class="settings-section-head">
+            <div class="settings-section-icon" style="background:var(--purple-soft);color:var(--purple)">${icon("sliders")}</div>
+            <div>
+              <h2>Источник метаданных</h2>
+              <p>Откуда брать каталог, постеры, сезоны и даты выхода серий. Если у основного источника нет ключа, СериалХаб использует второй настроенный.</p>
+            </div>
+          </div>
+          <div class="form-grid">
+            ${selectField({ name: "metadata_provider", label: "Основной источник", value: values.metadata_provider || "tmdb", options: [{ value: "tmdb", label: "TMDB" }, { value: "kinopoisk", label: "Кинопоиск" }], span: true, hint: "В каталоге можно переключаться между TMDB и Кинопоиском, если настроены оба ключа." })}
+          </div>
+        </section>
+
+        <section class="panel" style="margin-top:18px">
+          <div class="settings-section-head">
             <div class="settings-section-icon" style="background:var(--blue-soft);color:var(--blue)">${icon("key")}</div>
             <div>
               <h2>TMDB</h2>
@@ -165,6 +204,21 @@ async function renderSettings(root) {
             ${textField({ name: "tmdb_api_key", label: "API-ключ", secret: true, clearable: true, secretSet: tmdbSet, placeholder: SECRET_PLACEHOLDERS.tmdb_api_key, span: true, hint: `Подойдёт ключ v3 (32 символа) или Read Access Token v4 (начинается с <code>eyJ…</code>). Получить: <a class="link" href="https://www.themoviedb.org/settings/api" target="_blank" rel="noopener noreferrer">themoviedb.org/settings/api</a>. Без ключа работает только прямой поиск раздач.` })}
           </div>
           <div style="margin-top:18px">${testRow("tmdb", "Проверить TMDB")}</div>
+        </section>
+
+        <section class="panel" style="margin-top:18px">
+          <div class="settings-section-head">
+            <div class="settings-section-icon" style="background:var(--amber-soft);color:var(--amber)">${icon("film")}</div>
+            <div>
+              <h2>Кинопоиск</h2>
+              <p>Альтернативный источник метаданных: каталог российских сериалов, постеры, сезоны, серии и даты выхода.</p>
+            </div>
+          </div>
+          <div class="form-grid">
+            ${textField({ name: "kinopoisk_api_key", label: "API-ключ (токен)", secret: true, clearable: true, secretSet: kinopoiskSet, placeholder: SECRET_PLACEHOLDERS.kinopoisk_api_key, span: true, hint: `Токен выдаётся в личном кабинете <a class="link" href="https://dashboard.poiskkino.dev" target="_blank" rel="noopener noreferrer">dashboard.poiskkino.dev</a>. Запросы идут через <code>api.poiskkino.dev</code>; на бесплатном тарифе доступны первые 10 страниц каталога.` })}
+            ${textField({ name: "kinopoisk_base_url", label: "Адрес API", value: values.kinopoisk_base_url || "https://api.poiskkino.dev", placeholder: "https://api.poiskkino.dev", span: true, hint: "Обычно менять не нужно. Можно указать зеркало <code>https://eu-api.poiskkino.dev</code>." })}
+          </div>
+          <div style="margin-top:18px">${testRow("kinopoisk", "Проверить Кинопоиск")}</div>
         </section>
 
         <section class="panel" style="margin-top:18px">
@@ -356,7 +410,7 @@ async function renderSettings(root) {
       if (typeof value === "string" && value === "" && ["qbittorrent_url", "rutor_base_url"].includes(name)) {
         return { field: name, message: name === "qbittorrent_url" ? "Укажите адрес WebUI qBittorrent" : "Укажите адрес Rutor" };
       }
-      if (typeof value === "string" && value !== "" && ["qbittorrent_url", "rutor_base_url", "prowlarr_url"].includes(name)) {
+      if (typeof value === "string" && value !== "" && ["qbittorrent_url", "rutor_base_url", "prowlarr_url", "kinopoisk_base_url"].includes(name)) {
         if (!/^https?:\/\/[^\s/]+/i.test(value)) {
           return { field: name, message: "Адрес должен начинаться с http:// или https:// и содержать домен" };
         }
@@ -422,6 +476,7 @@ async function renderSettings(root) {
     for (const [name, value] of Object.entries(data)) {
       if (name.startsWith("qbittorrent_") && name.endsWith("_set")) continue;
       if (name.startsWith("tmdb_api_key_")) continue;
+      if (name.startsWith("kinopoisk_api_key_")) continue;
       if (name.startsWith("prowlarr_api_key_")) continue;
       body[name] = value;
     }
@@ -448,7 +503,7 @@ async function renderSettings(root) {
           if (toggle) toggle.innerHTML = icon("eye");
         }
       }
-      for (const name of ["qbittorrent_url", "rutor_base_url", "prowlarr_url", "monitor_interval_minutes", "min_seeders_default"]) {
+      for (const name of ["qbittorrent_url", "rutor_base_url", "prowlarr_url", "kinopoisk_base_url", "metadata_provider", "monitor_interval_minutes", "min_seeders_default"]) {
         const el = inputOf(name);
         if (el) el.value = values[name] ?? "";
       }
@@ -482,6 +537,10 @@ async function renderSettings(root) {
     } else if (service === "tmdb") {
       const key = inputOf("tmdb_api_key")?.value.trim();
       if (key) overrides.tmdb_api_key = key;
+    } else if (service === "kinopoisk") {
+      const key = inputOf("kinopoisk_api_key")?.value.trim();
+      if (key) overrides.kinopoisk_api_key = key;
+      overrides.kinopoisk_base_url = data.kinopoisk_base_url;
     } else if (service === "rutor") {
       overrides.rutor_base_url = data.rutor_base_url;
     } else if (service === "prowlarr") {

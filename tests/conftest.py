@@ -15,6 +15,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from app.config import DEFAULT_SETTINGS, EnvConfig
+from app.kinopoisk import KinopoiskClient, KinopoiskError
 from app.main import create_app
 from app.providers import (
     ProviderManager,
@@ -370,6 +371,123 @@ class FakeTMDB:
 
 
 # ---------------------------------------------------------------------------
+# Fake Kinopoisk
+# ---------------------------------------------------------------------------
+
+
+def build_kp_series(
+    kp_id: int,
+    title: str,
+    *,
+    seasons: tuple[tuple[int, int], ...] = ((69, 17), (22, 8)),
+    today: date | None = None,
+    **overrides: Any,
+) -> dict[str, Any]:
+    """Build a series object shaped like KinopoiskClient.get_series output."""
+    data = build_series(kp_id, title, seasons=seasons, today=today)
+    data.pop("tmdb_id", None)
+    data.update(
+        {
+            "source": "kinopoisk",
+            "source_id": kp_id,
+            "kinopoisk_id": kp_id,
+            "tmdb_id": None,
+            "poster_path": "https://avatars.mds.yandex.net/kp-poster.jpg",
+            "backdrop_path": "https://avatars.mds.yandex.net/kp-backdrop.jpg",
+            "homepage": f"https://www.kinopoisk.ru/series/{kp_id}/",
+            "original_language": "ru",
+            "origin_country": ["RU"],
+        }
+    )
+    data.update(overrides)
+    return data
+
+
+class FakeKinopoisk:
+    def __init__(self) -> None:
+        self.series: dict[int, dict[str, Any]] = {}
+        self.test_calls = 0
+
+    def get_series_sync(self, kp_id: int) -> dict[str, Any]:
+        data = self.series.get(int(kp_id))
+        if data is None:
+            raise KinopoiskError("Сериал не найден в Кинопоиске.", 404)
+        return copy.deepcopy(data)
+
+    def refresh_sync(self, kp_id: int) -> dict[str, Any]:
+        data = self.series.get(int(kp_id))
+        if data is None:
+            raise KinopoiskError("Сериал не найден в Кинопоиске.", 404)
+        return {
+            "next_episode_to_air": copy.deepcopy(data.get("next_episode_to_air")),
+            "last_episode_to_air": copy.deepcopy(data.get("last_episode_to_air")),
+            "status": data.get("status"),
+            "status_label": data.get("status_label"),
+        }
+
+    @staticmethod
+    def _card(data: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "source": "kinopoisk",
+            "source_id": data["kinopoisk_id"],
+            "kinopoisk_id": data["kinopoisk_id"],
+            "tmdb_id": None,
+            "title": data["title"],
+            "original_title": data["original_title"],
+            "year": data["year"],
+            "first_air_date": data["first_air_date"],
+            "overview": data["overview"],
+            "poster_path": data["poster_path"],
+            "backdrop_path": data["backdrop_path"],
+            "vote_average": data["vote_average"],
+            "vote_count": data["vote_count"],
+            "popularity": data["popularity"],
+            "original_language": data["original_language"],
+            "origin_country": data["origin_country"],
+        }
+
+    def browse_sync(self, query: str | None = None, page: int = 1, sort: str = "popular") -> dict[str, Any]:
+        needle = (query or "").strip().lower()
+        results = []
+        for data in self.series.values():
+            if needle and needle not in data["title"].lower():
+                continue
+            results.append(self._card(data))
+        if sort == "new":
+            results.sort(key=lambda item: item["first_air_date"] or "", reverse=True)
+        elif sort == "rating":
+            results.sort(key=lambda item: item["vote_average"], reverse=True)
+        else:
+            results.sort(key=lambda item: item["popularity"], reverse=True)
+        return {
+            "source": "kinopoisk",
+            "results": results,
+            "page": page,
+            "total_pages": 1,
+            "total_results": len(results),
+            "filtered_russian": bool(needle),
+            "sort": sort,
+        }
+
+    def test_sync(self) -> dict[str, Any]:
+        self.test_calls += 1
+        return {"ok": True, "message": "Кинопоиск доступен, ключ рабочий", "sample": len(self.series)}
+
+    def air_episode(self, kp_id: int, season_number: int, episode_number: int, air_date: str | None = None) -> None:
+        data = self.series[int(kp_id)]
+        target = None
+        for season in data["seasons"]:
+            if season["season_number"] == season_number:
+                for ep in season["episodes"]:
+                    if ep["episode_number"] == episode_number:
+                        ep["air_date"] = air_date or date.today().isoformat()
+                        target = ep
+        if target is None:
+            raise AssertionError("episode not found")
+        recompute_series_dates(data)
+
+
+# ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
 
@@ -404,7 +522,22 @@ def fake_tmdb() -> FakeTMDB:
 
 
 @pytest.fixture
-def app(env: EnvConfig, monkeypatch: pytest.MonkeyPatch, fake_qbit: FakeQbit, fake_providers: FakeProviders, fake_tmdb: FakeTMDB):
+def fake_kinopoisk() -> FakeKinopoisk:
+    fake = FakeKinopoisk()
+    fake.series[300] = build_kp_series(300, "Слово пацана")
+    fake.series[400] = build_kp_series(400, "Мажор")
+    return fake
+
+
+@pytest.fixture
+def app(
+    env: EnvConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_qbit: FakeQbit,
+    fake_providers: FakeProviders,
+    fake_tmdb: FakeTMDB,
+    fake_kinopoisk: FakeKinopoisk,
+):
     application = create_app(env, start_scheduler=False)
 
     def fake_from_settings(cls, settings, overrides=None, *, timeout: float = 15.0):
@@ -423,6 +556,18 @@ def app(env: EnvConfig, monkeypatch: pytest.MonkeyPatch, fake_qbit: FakeQbit, fa
     async def fake_tmdb_test(self):
         return fake_tmdb.test_sync()
 
+    async def fake_kp_get_series(self, kp_id: int, *, use_cache: bool = True):
+        return fake_kinopoisk.get_series_sync(kp_id)
+
+    async def fake_kp_refresh_air_info(self, kp_id: int):
+        return fake_kinopoisk.refresh_sync(kp_id)
+
+    async def fake_kp_browse(self, query=None, page: int = 1, sort: str = "popular"):
+        return fake_kinopoisk.browse_sync(query, page, sort)
+
+    async def fake_kp_test(self):
+        return fake_kinopoisk.test_sync()
+
     async def fake_rutor_search(self, query: str, client=None):
         return fake_providers.sync_search(query)
 
@@ -435,12 +580,17 @@ def app(env: EnvConfig, monkeypatch: pytest.MonkeyPatch, fake_qbit: FakeQbit, fa
     monkeypatch.setattr(TMDBClient, "refresh_air_info", fake_refresh_air_info)
     monkeypatch.setattr(TMDBClient, "browse", fake_browse)
     monkeypatch.setattr(TMDBClient, "test_connection", fake_tmdb_test)
+    monkeypatch.setattr(KinopoiskClient, "get_series", fake_kp_get_series)
+    monkeypatch.setattr(KinopoiskClient, "refresh_air_info", fake_kp_refresh_air_info)
+    monkeypatch.setattr(KinopoiskClient, "browse", fake_kp_browse)
+    monkeypatch.setattr(KinopoiskClient, "test_connection", fake_kp_test)
     monkeypatch.setattr(RutorProvider, "search", fake_rutor_search)
     monkeypatch.setattr(ProwlarrProvider, "search", fake_prowlarr_search)
 
     application.state.fake_qbit = fake_qbit
     application.state.fake_providers = fake_providers
     application.state.fake_tmdb = fake_tmdb
+    application.state.fake_kinopoisk = fake_kinopoisk
     return application
 
 

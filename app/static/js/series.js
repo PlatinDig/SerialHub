@@ -1,4 +1,4 @@
-/* СериалХаб — карточка сериала (детали TMDB + раздачи + сезоны) */
+/* СериалХаб — карточка сериала (детали TMDB / Кинопоиска + раздачи + сезоны) */
 
 import {
   api,
@@ -30,8 +30,19 @@ function seedersClass(n) {
   return "seeders-strong";
 }
 
-function trackedSubFor(tmdbId) {
-  return (state.subscriptions?.items || []).find((s) => Number(s.tmdb_id) === Number(tmdbId)) || null;
+function subSource(sub) {
+  if (sub.metadata_source === "kinopoisk" || sub.metadata_source === "tmdb") return sub.metadata_source;
+  return sub.kinopoisk_id && !sub.tmdb_id ? "kinopoisk" : "tmdb";
+}
+
+function trackedSubFor(source, seriesId) {
+  const key = source === "kinopoisk" ? "kinopoisk" : "tmdb";
+  const field = key === "kinopoisk" ? "kinopoisk_id" : "tmdb_id";
+  return (
+    (state.subscriptions?.items || []).find(
+      (s) => subSource(s) === key && Number(s[field]) === Number(seriesId)
+    ) || null
+  );
 }
 
 function episodeItemHtml(ep, today) {
@@ -44,7 +55,8 @@ function episodeItemHtml(ep, today) {
     </div>`;
 }
 
-export function openSeriesDetail(tmdbId) {
+export function openSeriesDetail(seriesId, source = "tmdb") {
+  const metaSource = source === "kinopoisk" ? "kinopoisk" : "tmdb";
   const entry = openModal({
     size: "modal-xl",
     label: "Сериал",
@@ -67,10 +79,14 @@ export function openSeriesDetail(tmdbId) {
       const root = modal.querySelector("[data-detail-root]");
       let details = null;
       let selectedSeason = null;
+      let releasesData = null;
+
+      const subFor = () =>
+        trackedSubFor(details?.source || metaSource, details?.source_id ?? seriesId);
 
       const syncTracked = () => {
         if (!details) return;
-        const sub = trackedSubFor(details.tmdb_id);
+        const sub = subFor();
         const btn = root.querySelector("[data-track-btn]");
         if (!btn) return;
         if (sub) {
@@ -123,6 +139,11 @@ export function openSeriesDetail(tmdbId) {
 
       const renderDetails = () => {
         const d = details;
+        const dSource = d.source || metaSource;
+        const dId = d.source_id ?? seriesId;
+        const externalLink = dSource === "kinopoisk"
+          ? `<a class="btn btn-ghost" href="https://www.kinopoisk.ru/series/${Number(dId)}/" target="_blank" rel="noopener noreferrer">${icon("external")} Кинопоиск</a>`
+          : `<a class="btn btn-ghost" href="https://www.themoviedb.org/tv/${Number(dId)}?language=ru-RU" target="_blank" rel="noopener noreferrer">${icon("external")} TMDB</a>`;
         const backdrop = backdropUrl(d.backdrop_path, "w1280");
         const seasons = (d.seasons || []).slice().sort((a, b) => Number(a.season_number) - Number(b.season_number));
         const facts = [];
@@ -149,7 +170,7 @@ export function openSeriesDetail(tmdbId) {
               <p class="detail-overview">${esc(d.overview || "Описание пока не заполнено на русском языке.")}</p>
               <div class="hero-actions">
                 <button class="btn btn-primary" type="button" data-track-btn data-mode="create">${icon("bell")} Отслеживать сериал</button>
-                <a class="btn btn-ghost" href="https://www.themoviedb.org/tv/${Number(d.tmdb_id)}?language=ru-RU" target="_blank" rel="noopener noreferrer">${icon("external")} TMDB</a>
+                ${externalLink}
               </div>
               <div class="info-box" data-tracked-note hidden style="margin-top:14px;padding:10px 12px;font-size:12.5px"></div>
             </div>
@@ -187,7 +208,7 @@ export function openSeriesDetail(tmdbId) {
         selectedSeason = seasons.length ? Number(seasons[seasons.length - 1].season_number) : null;
         renderEpisodes();
         syncTracked();
-        renderTrackedNote(trackedSubFor(d.tmdb_id));
+        renderTrackedNote(subFor());
 
         root.querySelectorAll("[data-series-season]").forEach((chip) => {
           chip.addEventListener("click", () => {
@@ -197,15 +218,15 @@ export function openSeriesDetail(tmdbId) {
         });
 
         root.querySelector("[data-track-btn]").addEventListener("click", () => {
-          const sub = trackedSubFor(d.tmdb_id);
+          const sub = subFor();
           openSubscribeModal({
             series: d,
             existing: sub,
             onDone: async () => {
               await refreshSubscriptions();
               syncTracked();
-              renderTrackedNote(trackedSubFor(d.tmdb_id));
-              renderReleases();
+              renderTrackedNote(subFor());
+              if (releasesData) renderReleases(releasesData);
             },
           });
         });
@@ -221,7 +242,7 @@ export function openSeriesDetail(tmdbId) {
           return;
         }
         const releases = data?.results || [];
-        const downloads = trackedSubFor(details.tmdb_id)?.downloads || [];
+        const downloads = subFor()?.downloads || [];
         const downloadedIds = new Set(downloads.map((x) => x.release_id));
         const downloadedHashes = new Set(downloads.map((x) => (x.info_hash || "").toLowerCase()).filter(Boolean));
         const warnings = data?.warnings || [];
@@ -285,7 +306,7 @@ export function openSeriesDetail(tmdbId) {
               onDone: async () => {
                 await refreshSubscriptions();
                 renderReleases(data);
-                renderTrackedNote(trackedSubFor(details.tmdb_id));
+                renderTrackedNote(subFor());
                 syncTracked();
               },
             });
@@ -302,7 +323,7 @@ export function openSeriesDetail(tmdbId) {
 
       (async () => {
         try {
-          details = await api(`/series/${Number(tmdbId)}`);
+          details = await api(`/series/${Number(seriesId)}`, { query: { source: metaSource } });
           if (!modal.isConnected) return;
           if (!state.subscriptions) await refreshSubscriptions();
           renderDetails();
@@ -312,8 +333,9 @@ export function openSeriesDetail(tmdbId) {
           return;
         }
         try {
-          const releases = await api(`/series/${Number(tmdbId)}/releases`);
+          const releases = await api(`/series/${Number(seriesId)}/releases`, { query: { source: metaSource } });
           if (!modal.isConnected) return;
+          releasesData = releases;
           renderReleases(releases);
         } catch (err) {
           if (!modal.isConnected) return;

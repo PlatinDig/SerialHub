@@ -54,7 +54,7 @@ function seasonNumbersFromSeries(series) {
 
 /**
  * @param {object} opts
- * @param {object} [opts.series]   TMDB-сериал (объект из /api/series/{id}) или ручной {title, search_query}
+ * @param {object} [opts.series]   сериал из каталога (объект из /api/series/{id} с source/source_id) или ручной {title, search_query}
  * @param {object} [opts.release]  выбранная раздача (тогда она скачивается сразу)
  * @param {object} [opts.existing] существующая подписка (режим редактирования)
  * @param {string} [opts.presetTitle]
@@ -82,7 +82,11 @@ export async function openSubscribeModal(opts = {}) {
 
   const title = (series?.title || opts.presetTitle || "").trim();
   const searchQuery = (series?.search_query || opts.presetQuery || title).trim();
-  const hasTmdb = Boolean(series?.tmdb_id);
+  const seriesSource =
+    series?.metadata_source ||
+    series?.source ||
+    (series?.kinopoisk_id && !series?.tmdb_id ? "kinopoisk" : "tmdb");
+  const hasSeries = Boolean(series?.tmdb_id || series?.kinopoisk_id || series?.source_id);
   const seasonsAvailable = seasonNumbersFromSeries(series);
 
   // Defaults -------------------------------------------------------------
@@ -148,7 +152,7 @@ export async function openSubscribeModal(opts = {}) {
       </div>`
     : "";
 
-  const seriesLine = hasTmdb
+  const seriesLine = hasSeries
     ? `${esc(title)}${series.year ? ` · ${series.year}` : ""}${seasonsAvailable.length ? ` · ${seasonsAvailable.length} ${pluralRu(seasonsAvailable.length, "сезон", "сезона", "сезонов")}` : ""}`
     : `«${esc(manualTitle || "Сериал")}»`;
 
@@ -169,7 +173,7 @@ export async function openSubscribeModal(opts = {}) {
     <form class="modal-body" data-subscribe-form novalidate>
       ${releaseHtml}
       <input type="hidden" name="title" value="${esc(manualTitle)}">
-      ${hasTmdb ? "" : `
+      ${hasSeries ? "" : `
         <div class="field" style="margin-bottom:16px">
           <label class="field-label" for="sub-title-input">Название сериала для поиска</label>
           <input class="input" id="sub-title-input" name="titleInput" type="text" value="${esc(manualTitle)}" placeholder="Например, Мажор" autocomplete="off" maxlength="300">
@@ -235,7 +239,7 @@ export async function openSubscribeModal(opts = {}) {
         errorBox.hidden = false;
       };
 
-      if (hasTmdb && seasonsAvailable.length) {
+      if (hasSeries && seasonsAvailable.length) {
         modal.addEventListener("click", (event) => {
           const chip = event.target.closest("[data-season]");
           if (!chip) return;
@@ -266,7 +270,9 @@ export async function openSubscribeModal(opts = {}) {
         const body = {
           title: finalTitle,
           original_title: series?.original_title || null,
-          tmdb_id: hasTmdb ? series.tmdb_id : null,
+          metadata_source: hasSeries ? seriesSource : null,
+          tmdb_id: hasSeries && seriesSource === "tmdb" ? (series.tmdb_id ?? series.source_id) : null,
+          kinopoisk_id: hasSeries && seriesSource === "kinopoisk" ? (series.kinopoisk_id ?? series.source_id) : null,
           year: series?.year || null,
           poster_path: series?.poster_path || null,
           search_query: finalTitle,
@@ -338,7 +344,7 @@ function openEditModal(existing, onDone) {
           .join("")}
       </div>
       <div class="field-hint" style="margin-top:8px">Ничего не выбрано — все сезоны.</div>`
-    : `<div class="field-hint">Список сезонов появится после первого обновления данных TMDB. Сейчас: ${esc(
+    : `<div class="field-hint">Список сезонов появится после первого обновления данных ${existing.metadata_source === "kinopoisk" ? "Кинопоиска" : existing.tmdb_id ? "TMDB" : "источника метаданных"}. Сейчас: ${esc(
         (existing.seasons || []).length ? existing.seasons.join(", ") : "все сезоны"
       )}.</div>`;
 

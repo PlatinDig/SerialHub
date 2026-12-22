@@ -286,6 +286,8 @@
 
 /* ---------- catalog ---------- */
 
+.source-switch { display: flex; align-items: center; gap: 6px; margin-left: auto; flex-wrap: wrap; }
+.source-switch .btn { height: 34px; }
 .catalog-bar {
   display: flex;
   align-items: center;

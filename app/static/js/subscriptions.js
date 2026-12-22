@@ -108,9 +108,13 @@ function subCardHtml(sub) {
   ];
   if (sub.status_label) chips.push(`<span class="sub-chip">${icon("activity")} ${esc(sub.status_label)}</span>`);
 
+  const metaSource = sub.metadata_source === "kinopoisk" || (!sub.metadata_source && sub.kinopoisk_id && !sub.tmdb_id) ? "kinopoisk" : "tmdb";
+  const metaId = metaSource === "kinopoisk"
+    ? (sub.kinopoisk_id ? `Кинопоиск #${sub.kinopoisk_id}` : null)
+    : (sub.tmdb_id ? `TMDB #${sub.tmdb_id}` : null);
   const progressLabel = aired > 0
     ? `Покрыто <strong>${covered}</strong> из <strong>${aired}</strong> ${pluralRu(aired, "вышедшей серии", "вышедших серий", "вышедших серий")}`
-    : `Скачано серий: <strong>${covered}</strong>${sub.tmdb_id ? " · данные о сериях появятся после проверки TMDB" : ""}`;
+    : `Скачано серий: <strong>${covered}</strong>${metaId ? " · данные о сериях появятся после проверки источника метаданных" : ""}`;
 
   return `
     <div class="sub-card ${isError ? "is-error" : ""}">
@@ -121,7 +125,7 @@ function subCardHtml(sub) {
             <h2 class="sub-title">${esc(sub.title)}</h2>
             <div class="sub-sub">
               ${sub.year ? `<span>${sub.year}</span>` : ""}
-              ${sub.tmdb_id ? `<span>· TMDB #${sub.tmdb_id}</span>` : `<span>· ручной поиск: «${esc(sub.search_query)}»</span>`}
+              ${metaId ? `<span>· ${esc(metaId)}</span>` : `<span>· ручной поиск: «${esc(sub.search_query)}»</span>`}
               <span>· добавлен ${esc(formatDate(sub.created_at, { short: true }))}</span>
             </div>
           </div>

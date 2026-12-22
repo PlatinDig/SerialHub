@@ -1,6 +1,6 @@
 services:
   serialhub:
-    image: platondig/serialhub:1.0.0
+    image: platondig/serialhub:1.1.0
     build: .
     container_name: serialhub
     restart: unless-stopped
@@ -19,6 +19,9 @@ services:
       QBITTORRENT_PASSWORD: "${QBITTORRENT_PASSWORD:-}"
       # Необязательные стартовые значения; дальше всё можно менять в веб-интерфейсе.
       TMDB_API_KEY: "${TMDB_API_KEY:-}"
+      KINOPOISK_API_KEY: "${KINOPOISK_API_KEY:-}"
+      KINOPOISK_BASE_URL: "${KINOPOISK_BASE_URL:-https://api.poiskkino.dev}"
+      METADATA_PROVIDER: "${METADATA_PROVIDER:-tmdb}"
       RUTOR_BASE_URL: "${RUTOR_BASE_URL:-https://rutor.info}"
       PROWLARR_URL: "${PROWLARR_URL:-}"
       PROWLARR_API_KEY: "${PROWLARR_API_KEY:-}"

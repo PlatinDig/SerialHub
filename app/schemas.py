@@ -30,6 +30,8 @@ class SubscribeIn(BaseModel):
     title: str = Field(min_length=1, max_length=300)
     original_title: str | None = None
     tmdb_id: int | None = None
+    kinopoisk_id: int | None = None
+    metadata_source: Literal["tmdb", "kinopoisk"] | None = None
     year: int | None = None
     poster_path: str | None = None
     search_query: str | None = None
@@ -58,6 +60,9 @@ class SettingsIn(BaseModel):
     qbittorrent_tags: str | None = None
     qbittorrent_verify_ssl: bool | None = None
     tmdb_api_key: str | None = None
+    kinopoisk_api_key: str | None = None
+    kinopoisk_base_url: str | None = None
+    metadata_provider: Literal["tmdb", "kinopoisk"] | None = None
     rutor_base_url: str | None = None
     prowlarr_url: str | None = None
     prowlarr_api_key: str | None = None
@@ -68,5 +73,5 @@ class SettingsIn(BaseModel):
 
 
 class TestConnectionIn(BaseModel):
-    service: Literal["qbittorrent", "tmdb", "prowlarr", "rutor"]
+    service: Literal["qbittorrent", "tmdb", "kinopoisk", "prowlarr", "rutor"]
     overrides: dict[str, Any] = Field(default_factory=dict)

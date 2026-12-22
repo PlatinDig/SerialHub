@@ -38,6 +38,7 @@ from .release_parser import (
     format_ranges,
     release_matches,
 )
+from .kinopoisk import KinopoiskClient, KinopoiskError
 from .scheduler import scheduler_loop
 from .schemas import SettingsIn, SubscribeIn, SubscriptionPatch, TestConnectionIn
 from .settings import SettingsError, SettingsService
@@ -162,6 +163,9 @@ def serialize_subscription(
         "title": sub["title"],
         "original_title": sub.get("original_title"),
         "tmdb_id": sub.get("tmdb_id"),
+        "kinopoisk_id": sub.get("kinopoisk_id"),
+        "metadata_source": sub.get("metadata_source")
+        or ("kinopoisk" if sub.get("kinopoisk_id") and not sub.get("tmdb_id") else "tmdb"),
         "year": sub.get("year"),
         "poster_path": sub.get("poster_path"),
         "search_query": sub.get("search_query"),
@@ -252,7 +256,8 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
     settings = SettingsService(db, env.defaults)
     providers = ProviderManager(settings)
     tmdb = TMDBClient(settings)
-    monitor = MonitorService(db, settings, providers, tmdb)
+    kinopoisk = KinopoiskClient(settings)
+    monitor = MonitorService(db, settings, providers, tmdb, kinopoisk)
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
@@ -281,6 +286,7 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
     application.state.settings = settings
     application.state.providers = providers
     application.state.tmdb = tmdb
+    application.state.kinopoisk = kinopoisk
     application.state.monitor = monitor
 
     @application.middleware("http")
@@ -320,6 +326,11 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
             "version": APP_VERSION,
             "qbittorrent": qbit,
             "tmdb": {"configured": tmdb.is_configured()},
+            "kinopoisk": {"configured": kinopoisk.is_configured()},
+            "metadata": {
+                "provider": _active_provider(),
+                "preferred": _preferred_provider(),
+            },
             "rutor": {"configured": True, "base_url": eff.get("rutor_base_url")},
             "prowlarr": {
                 "configured": bool(eff.get("prowlarr_url") and eff.get("prowlarr_api_key")),
@@ -377,6 +388,18 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
             except TMDBError as exc:
                 return {"ok": False, "message": exc.message}
 
+        if body.service == "kinopoisk":
+            key = str(overrides.get("kinopoisk_api_key") or "").strip() or None
+            base = str(overrides.get("kinopoisk_base_url") or "").strip() or None
+            if key is None and not kinopoisk.is_configured():
+                return {"ok": False, "message": "Сначала укажите API-ключ Кинопоиска"}
+            try:
+                client = KinopoiskClient(settings, timeout=15.0, key_override=key, base_override=base)
+                info = await client.test_connection()
+                return {"ok": True, "message": info.get("message") or "Кинопоиск доступен"}
+            except KinopoiskError as exc:
+                return {"ok": False, "message": exc.message}
+
         if body.service == "rutor":
             base = str(overrides.get("rutor_base_url") or "").strip() or str(
                 settings.effective().get("rutor_base_url") or ""
@@ -406,44 +429,108 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
         raise HTTPException(status_code=422, detail="Неизвестный сервис для проверки")
 
     # ------------------------------------------------------------------
-    # Catalog (TMDB)
+    # Catalog (TMDB / Kinopoisk)
     # ------------------------------------------------------------------
+
+    PROVIDER_LABELS = {"tmdb": "TMDB", "kinopoisk": "Кинопоиск"}
+
+    def _configured_providers() -> dict[str, bool]:
+        return {"tmdb": tmdb.is_configured(), "kinopoisk": kinopoisk.is_configured()}
+
+    def _preferred_provider() -> str:
+        preferred = str(settings.effective().get("metadata_provider") or "tmdb").strip().lower()
+        return preferred if preferred in PROVIDER_LABELS else "tmdb"
+
+    def _active_provider() -> str:
+        preferred = _preferred_provider()
+        configured = _configured_providers()
+        if configured.get(preferred):
+            return preferred
+        other = "kinopoisk" if preferred == "tmdb" else "tmdb"
+        return other if configured.get(other) else preferred
+
+    def _metadata_client(source: str | None, *, for_subscription: bool = False) -> tuple[str, Any]:
+        key = (source or _active_provider() or "").strip().lower()
+        if key not in PROVIDER_LABELS:
+            raise HTTPException(
+                status_code=422,
+                detail="Неизвестный источник метаданных. Допустимо: tmdb или kinopoisk.",
+            )
+        client: Any = tmdb if key == "tmdb" else kinopoisk
+        if not client.is_configured():
+            label = PROVIDER_LABELS[key]
+            if for_subscription:
+                raise HTTPException(status_code=400, detail=f"{label} API-ключ не настроен.")
+            raise HTTPException(
+                status_code=503,
+                detail=f"{label} API-ключ не настроен. Добавьте ключ в «Настройках» или пользуйтесь поиском раздач.",
+            )
+        return key, client
+
+    def _normalize_catalog_results(key: str, data: dict[str, Any]) -> dict[str, Any]:
+        data["source"] = key
+        data["provider_label"] = PROVIDER_LABELS[key]
+        for item in data.get("results") or []:
+            if not isinstance(item, dict):
+                continue
+            item["source"] = key
+            if key == "kinopoisk":
+                item["source_id"] = item.get("source_id") or item.get("kinopoisk_id")
+            else:
+                item["source_id"] = item.get("source_id") or item.get("tmdb_id")
+        return data
+
+    def _sub_matches_series(sub: dict[str, Any], key: str, series_id: int) -> bool:
+        source = sub.get("metadata_source") or (
+            "kinopoisk" if sub.get("kinopoisk_id") and not sub.get("tmdb_id") else "tmdb"
+        )
+        if source != key:
+            return False
+        id_field = "kinopoisk_id" if key == "kinopoisk" else "tmdb_id"
+        return sub.get(id_field) == series_id
 
     @api.get("/series/search")
     async def series_search(
         q: str | None = Query(default=None, max_length=200),
         page: int = Query(default=1, ge=1, le=500),
         sort: str = Query(default="popular"),
+        source: str | None = Query(default=None),
     ) -> dict[str, Any]:
-        if not tmdb.is_configured():
-            raise HTTPException(
-                status_code=503,
-                detail="TMDB API-ключ не настроен. Добавьте ключ в «Настройках» или пользуйтесь поиском раздач.",
-            )
+        key, client = _metadata_client(source)
         try:
-            return await tmdb.browse(q, page=page, sort=sort)
-        except TMDBError as exc:
+            data = await client.browse(q, page=page, sort=sort)
+        except (TMDBError, KinopoiskError) as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        return _normalize_catalog_results(key, data)
 
-    @api.get("/series/{tmdb_id}")
-    async def series_detail(tmdb_id: int) -> dict[str, Any]:
-        if not tmdb.is_configured():
-            raise HTTPException(status_code=503, detail="TMDB API-ключ не настроен.")
+    @api.get("/series/{series_id}")
+    async def series_detail(
+        series_id: int,
+        source: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        key, client = _metadata_client(source)
         try:
-            details = await tmdb.get_series(tmdb_id)
-        except TMDBError as exc:
+            details = await client.get_series(series_id)
+        except (TMDBError, KinopoiskError) as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
-        tracked = next((s["id"] for s in db.list_subscriptions() if s.get("tmdb_id") == tmdb_id), None)
+        details["source"] = key
+        details["source_id"] = series_id
+        tracked = next(
+            (s["id"] for s in db.list_subscriptions() if _sub_matches_series(s, key, series_id)),
+            None,
+        )
         details["tracked_subscription_id"] = tracked
         return details
 
-    @api.get("/series/{tmdb_id}/releases")
-    async def series_releases(tmdb_id: int) -> dict[str, Any]:
-        if not tmdb.is_configured():
-            raise HTTPException(status_code=503, detail="TMDB API-ключ не настроен.")
+    @api.get("/series/{series_id}/releases")
+    async def series_releases(
+        series_id: int,
+        source: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        key, client = _metadata_client(source)
         try:
-            details = await tmdb.get_series(tmdb_id)
-        except TMDBError as exc:
+            details = await client.get_series(series_id)
+        except (TMDBError, KinopoiskError) as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
         names = [name for name in (details.get("title"), details.get("original_title")) if name]
         queries: list[str] = []
@@ -457,8 +544,14 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
         filtered.releases = [r for r in filtered.releases if (r.id, r.info_hash) in relevant_keys]
         for name in filtered.providers:
             filtered.providers[name]["count"] = sum(1 for r in filtered.releases if r.source == name)
+        series_block: dict[str, Any] = {
+            "source": key,
+            "source_id": series_id,
+            "title": details.get("title"),
+        }
+        series_block["kinopoisk_id" if key == "kinopoisk" else "tmdb_id"] = series_id
         return {
-            "series": {"tmdb_id": details.get("tmdb_id"), "title": details.get("title")},
+            "series": series_block,
             **filtered.to_public(),
         }
 
@@ -513,18 +606,29 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
 
         payload = body.model_dump(exclude={"release"})
-        if body.tmdb_id is not None:
-            if not tmdb.is_configured():
-                raise HTTPException(status_code=400, detail="TMDB API-ключ не настроен.")
+        requested_source = body.metadata_source
+        if requested_source == "kinopoisk" and body.kinopoisk_id is None and body.tmdb_id is not None:
+            requested_source = "tmdb"
+        if requested_source is None:
+            requested_source = (
+                "kinopoisk"
+                if body.kinopoisk_id is not None and body.tmdb_id is None
+                else "tmdb"
+            )
+        series_id = body.kinopoisk_id if requested_source == "kinopoisk" else body.tmdb_id
+        if series_id is not None:
+            key, client = _metadata_client(requested_source, for_subscription=True)
             try:
-                details = await tmdb.get_series(int(body.tmdb_id))
-            except TMDBError as exc:
+                details = await client.get_series(int(series_id))
+            except (TMDBError, KinopoiskError) as exc:
                 raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
             payload.update(
                 {
                     "title": details["title"],
                     "original_title": details.get("original_title"),
-                    "tmdb_id": details["tmdb_id"],
+                    "metadata_source": key,
+                    "tmdb_id": details.get("tmdb_id") if key == "tmdb" else None,
+                    "kinopoisk_id": details.get("kinopoisk_id") if key == "kinopoisk" else None,
                     "year": details.get("year"),
                     "poster_path": details.get("poster_path"),
                     "metadata": series_metadata(details),
@@ -536,11 +640,15 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
             if release is not None and release.quality in QUALITY_VALUES and body.quality == "1080p" and release.quality != "1080p":
                 # A manually picked release defines the sensible default quality.
                 payload["quality"] = release.quality if release.quality != "unknown" else "any"
-        elif release is not None:
-            # Manual pick: prefer the quality of the selected release unless the
-            # client explicitly set something else.
-            if body.quality == "1080p" and release.quality not in {"1080p", "unknown"}:
-                payload["quality"] = release.quality if release.quality in QUALITY_VALUES else "any"
+        else:
+            payload["metadata_source"] = requested_source
+            payload["tmdb_id"] = None
+            payload["kinopoisk_id"] = None
+            if release is not None:
+                # Manual pick: prefer the quality of the selected release unless the
+                # client explicitly set something else.
+                if body.quality == "1080p" and release.quality not in {"1080p", "unknown"}:
+                    payload["quality"] = release.quality if release.quality in QUALITY_VALUES else "any"
 
         try:
             sub, created, summary = await monitor.create_subscription(payload, release)

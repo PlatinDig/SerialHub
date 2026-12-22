@@ -24,7 +24,7 @@ def manual_payload(release, **extra):
 def test_health_status_and_static(client):
     r = client.get("/api/health")
     assert r.status_code == 200
-    assert r.json() == {"status": "ok", "app": "СериалХаб", "version": "1.0.0"}
+    assert r.json() == {"status": "ok", "app": "СериалХаб", "version": "1.1.0"}
     assert r.headers["x-content-type-options"] == "nosniff"
     assert r.headers["cache-control"] == "no-store"
 
@@ -34,6 +34,8 @@ def test_health_status_and_static(client):
     assert status["app"] == "СериалХаб"
     assert status["qbittorrent"] == {"configured": True, "ok": True, "version": "v5.0.0", "error": None}
     assert status["tmdb"] == {"configured": True}
+    assert status["kinopoisk"] == {"configured": False}
+    assert status["metadata"] == {"provider": "tmdb", "preferred": "tmdb"}
     assert status["rutor"] == {"configured": True, "base_url": "https://rutor.info"}
     assert status["prowlarr"] == {"configured": False}
     assert status["monitor"] == {"enabled": True, "interval_minutes": 30}
@@ -281,7 +283,7 @@ def test_series_releases_filters_unrelated_titles(client, fake_providers):
     r = client.get("/api/series/200/releases")
     assert r.status_code == 200
     data = r.json()
-    assert data["series"] == {"tmdb_id": 200, "title": "Мажор"}
+    assert data["series"] == {"source": "tmdb", "source_id": 200, "tmdb_id": 200, "title": "Мажор"}
     assert [item["id"] for item in data["results"]] == ["rutor:1", "rutor:2"]
     assert data["providers"]["rutor"]["count"] == 2
     assert fake_providers.calls == [["Мажор"]]

@@ -51,25 +51,25 @@ export function journalListHtml(events, { compact = false } = {}) {
     .join("")}</div>`;
 }
 
-function onboardingHtml({ qbitOk, tmdbOk, hasSubs }) {
-  if (qbitOk && tmdbOk && hasSubs) return "";
+function onboardingHtml({ qbitOk, metaOk, hasSubs }) {
+  if (qbitOk && metaOk && hasSubs) return "";
   const steps = [
     { done: qbitOk, title: "Подключить qBittorrent", text: "Адрес WebUI, логин и пароль в настройках" },
-    { done: tmdbOk, title: "Добавить ключ TMDB", text: "Каталог, постеры и даты выхода серий" },
+    { done: metaOk, title: "Добавить ключ метаданных", text: "TMDB или Кинопоиск: каталог, постеры и даты выхода серий" },
     { done: hasSubs, title: "Выбрать первый сериал", text: "Подписка сама найдёт и скачает серии" },
     { done: false, title: "Подключить Jellyfin", text: "Укажите папку загрузок как библиотеку" },
   ];
   let title = "Настройте СериалХаб за пару минут";
   let text = "Осталось подключить сервисы — и новые серии любимых российских сериалов будут появляться в Jellyfin без вашего участия.";
   let actions = `<a class="btn btn-primary" href="#/settings">${icon("sliders")} Открыть настройки</a><a class="btn" href="#/catalog?tab=torrents">${icon("magnet")} Поиск раздач</a>`;
-  if (qbitOk && tmdbOk && !hasSubs) {
+  if (qbitOk && metaOk && !hasSubs) {
     title = "Всё готово для первой подписки";
     text = "Найдите сериал в каталоге или через поиск раздач, нажмите «Отслеживать» — СериалХаб скачает вышедшие серии и будет следить за новыми.";
     actions = `<a class="btn btn-primary" href="#/catalog">${icon("tv")} Выбрать сериал</a><a class="btn" href="#/catalog?tab=torrents">${icon("magnet")} Искать раздачи</a>`;
-  } else if (qbitOk && !tmdbOk) {
-    actions = `<a class="btn btn-primary" href="#/settings">${icon("key")} Добавить ключ TMDB</a><a class="btn" href="#/catalog?tab=torrents">${icon("magnet")} Искать раздачи</a>`;
+  } else if (qbitOk && !metaOk) {
+    actions = `<a class="btn btn-primary" href="#/settings">${icon("key")} Добавить ключ метаданных</a><a class="btn" href="#/catalog?tab=torrents">${icon("magnet")} Искать раздачи</a>`;
   } else if (!qbitOk) {
-    actions = `<a class="btn btn-primary" href="#/settings">${icon("server")} Настроить qBittorrent</a><a class="btn" href="#/settings">${icon("key")} Настройки TMDB</a>`;
+    actions = `<a class="btn btn-primary" href="#/settings">${icon("server")} Настроить qBittorrent</a><a class="btn" href="#/settings">${icon("key")} Настройки метаданных</a>`;
   }
   return `
     <section class="onboarding">
@@ -220,7 +220,7 @@ function downloadsPanelHtml() {
 
 function upcomingHtml(upcoming) {
   if (!upcoming || !upcoming.length) {
-    return `<div class="dl-empty">Ближайших премьер нет. Даты следующих серий подтягиваются из TMDB для отслеживаемых сериалов.</div>`;
+    return `<div class="dl-empty">Ближайших премьер нет. Даты следующих серий подтягиваются из TMDB или Кинопоиска для отслеживаемых сериалов.</div>`;
   }
   return `<div class="upcoming-list">${upcoming
     .map((item) => {
@@ -281,10 +281,10 @@ async function renderOverview(root) {
   const paint = () => {
     if (!alive) return;
     const qbitOk = Boolean(state.status?.qbittorrent?.ok);
-    const tmdbOk = Boolean(state.status?.tmdb?.configured);
+    const metaOk = Boolean(state.status?.tmdb?.configured || state.status?.kinopoisk?.configured);
     const hasSubs = (state.subscriptions?.items || []).length > 0;
 
-    root.querySelector("[data-onboarding]").innerHTML = onboardingHtml({ qbitOk, tmdbOk, hasSubs });
+    root.querySelector("[data-onboarding]").innerHTML = onboardingHtml({ qbitOk, metaOk, hasSubs });
     root.querySelector("[data-stats]").innerHTML = statsHtml(state.stats);
     root.querySelector("[data-downloads]").innerHTML = downloadsPanelHtml();
     root.querySelector("[data-upcoming]").innerHTML = upcomingHtml(state.stats?.upcoming);

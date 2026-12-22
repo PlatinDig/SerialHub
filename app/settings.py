@@ -4,10 +4,10 @@ from copy import deepcopy
 from typing import Any
 from urllib.parse import urlparse
 
-from .config import BOOL_FIELDS, DEFAULT_SETTINGS, INT_FIELDS, SECRET_FIELDS
+from .config import BOOL_FIELDS, DEFAULT_SETTINGS, INT_FIELDS, METADATA_PROVIDERS, SECRET_FIELDS
 from .db import Database
 
-URL_FIELDS = ("qbittorrent_url", "rutor_base_url", "prowlarr_url")
+URL_FIELDS = ("qbittorrent_url", "rutor_base_url", "prowlarr_url", "kinopoisk_base_url")
 
 
 class SettingsError(ValueError):
@@ -65,6 +65,7 @@ class SettingsService:
             public[key] = value
         public["qbittorrent_password_set"] = bool(eff.get("qbittorrent_password"))
         public["tmdb_api_key_set"] = bool(eff.get("tmdb_api_key"))
+        public["kinopoisk_api_key_set"] = bool(eff.get("kinopoisk_api_key"))
         public["prowlarr_api_key_set"] = bool(eff.get("prowlarr_api_key"))
         return public
 
@@ -85,6 +86,12 @@ class SettingsService:
             if key in BOOL_FIELDS:
                 clean[key] = _as_bool(value)
                 continue
+            if key == "metadata_provider":
+                provider = str(value).strip().lower()
+                if provider not in METADATA_PROVIDERS:
+                    raise SettingsError(f"Неизвестный источник метаданных: {provider}")
+                clean[key] = provider
+                continue
             if key in INT_FIELDS:
                 low, high = INT_FIELDS[key]
                 try:
@@ -97,7 +104,7 @@ class SettingsService:
                 continue
             text = str(value).strip()
             if key in URL_FIELDS:
-                allow_empty = key == "prowlarr_url"
+                allow_empty = key in {"prowlarr_url", "kinopoisk_base_url"}
                 text = _validate_url(key, text, allow_empty=allow_empty)
             elif key in {"qbittorrent_username", "qbittorrent_save_path", "qbittorrent_category", "qbittorrent_tags"}:
                 pass

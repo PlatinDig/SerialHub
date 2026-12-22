@@ -20,6 +20,7 @@ from .release_parser import (
     release_matches,
     resolve_release_ranges,
 )
+from .kinopoisk import KinopoiskClient, KinopoiskError
 from .settings import SettingsService
 from .tmdb import TMDBClient, TMDBError
 
@@ -73,11 +74,13 @@ class MonitorService:
         settings: SettingsService,
         providers: ProviderManager,
         tmdb: TMDBClient,
+        kinopoisk: KinopoiskClient | None = None,
     ):
         self.db = db
         self.settings = settings
         self.providers = providers
         self.tmdb = tmdb
+        self.kinopoisk = kinopoisk
         self.lock = asyncio.Lock()
         self._refresh_lock = asyncio.Lock()
         self._last_refresh = 0.0
@@ -86,11 +89,24 @@ class MonitorService:
     # Creation / subscription management
     # ------------------------------------------------------------------
 
-    def _find_existing(self, tmdb_id: int | None, search_query: str) -> dict[str, Any] | None:
+    @staticmethod
+    def _sub_source(sub: dict[str, Any]) -> str:
+        source = sub.get("metadata_source")
+        if source in {"tmdb", "kinopoisk"}:
+            return source
+        return "kinopoisk" if sub.get("kinopoisk_id") and not sub.get("tmdb_id") else "tmdb"
+
+    def _find_existing(
+        self,
+        provider: str,
+        provider_id: int | None,
+        search_query: str,
+    ) -> dict[str, Any] | None:
         subs = self.db.list_subscriptions()
-        if tmdb_id is not None:
+        if provider_id is not None:
+            id_field = "kinopoisk_id" if provider == "kinopoisk" else "tmdb_id"
             for sub in subs:
-                if sub.get("tmdb_id") == tmdb_id:
+                if self._sub_source(sub) == provider and sub.get(id_field) == provider_id:
                     return sub
             return None
         normalized = normalize_text(search_query)
@@ -114,7 +130,14 @@ class MonitorService:
         if quality not in QUALITY_VALUES:
             raise MonitorError("Недопустимое значение качества")
         min_seeders = max(0, int(data.get("min_seeders", 1)))
-        tmdb_id = data.get("tmdb_id")
+        provider = data.get("metadata_source")
+        if provider not in {"tmdb", "kinopoisk"}:
+            provider = (
+                "kinopoisk"
+                if data.get("kinopoisk_id") is not None and data.get("tmdb_id") is None
+                else "tmdb"
+            )
+        provider_id = data.get("kinopoisk_id") if provider == "kinopoisk" else data.get("tmdb_id")
         search_query = (data.get("search_query") or data.get("title") or "").strip()
         title = (data.get("title") or search_query).strip()
         if not title:
@@ -123,7 +146,7 @@ class MonitorService:
             search_query = title
 
         async with self.lock:
-            existing = self._find_existing(tmdb_id, search_query)
+            existing = self._find_existing(provider, provider_id, search_query)
             if existing and release is not None:
                 sub = await self._add_release_to_existing_locked(existing, release)
                 return sub, False, None
@@ -140,7 +163,9 @@ class MonitorService:
                 {
                     "title": title,
                     "original_title": data.get("original_title"),
-                    "tmdb_id": tmdb_id,
+                    "tmdb_id": data.get("tmdb_id") if provider == "tmdb" else None,
+                    "kinopoisk_id": data.get("kinopoisk_id") if provider == "kinopoisk" else None,
+                    "metadata_source": provider,
                     "year": data.get("year"),
                     "poster_path": data.get("poster_path"),
                     "search_query": search_query or title,
@@ -326,40 +351,50 @@ class MonitorService:
         title = sub["title"]
         started = time.monotonic()
 
-        # 1. Refresh air dates / next episode from TMDB (best effort).
-        if refresh_meta and sub.get("tmdb_id") and self.tmdb.is_configured():
+        # 1. Refresh air dates / next episode from the metadata provider (best effort).
+        if refresh_meta:
+            source = self._sub_source(sub)
+            air = None
             try:
-                air = await self.tmdb.refresh_air_info(int(sub["tmdb_id"]))
-                if air:
-                    meta = copy.deepcopy(sub.get("metadata") or {})
-                    meta["next_episode_to_air"] = air.get("next_episode_to_air")
-                    last = air.get("last_episode_to_air")
-                    meta["last_episode_to_air"] = last or meta.get("last_episode_to_air")
-                    meta["status_label"] = air.get("status_label") or meta.get("status_label")
-                    # Keep the aired-episode map fresh so full-season packs are
-                    # expanded to the number of episodes that have really aired.
-                    if last and last.get("season_number") is not None and last.get("episode_number"):
-                        try:
-                            season_key = str(int(last["season_number"]))
-                            ep_no = int(last["episode_number"])
-                            airdates = meta.setdefault("season_episode_airdates", {})
-                            dates = list(airdates.get(season_key) or [])
-                            if len(dates) < ep_no:
-                                dates.extend([None] * (ep_no - len(dates)))
-                            if last.get("air_date"):
-                                dates[ep_no - 1] = last["air_date"]
-                                for idx in range(ep_no - 1):
-                                    if dates[idx] is None:
-                                        dates[idx] = last["air_date"]
-                            airdates[season_key] = dates
-                            counts = meta.setdefault("season_episode_counts", {})
-                            counts[season_key] = max(int(counts.get(season_key) or 0), ep_no)
-                        except (TypeError, ValueError):
-                            pass
-                    self.db.update_subscription(sub_id, {"metadata": meta})
-                    sub["metadata"] = meta
-            except TMDBError as exc:
-                logger.info("TMDB refresh failed for %s: %s", title, exc.message)
+                if (
+                    source == "kinopoisk"
+                    and sub.get("kinopoisk_id")
+                    and self.kinopoisk is not None
+                    and self.kinopoisk.is_configured()
+                ):
+                    air = await self.kinopoisk.refresh_air_info(int(sub["kinopoisk_id"]))
+                elif source == "tmdb" and sub.get("tmdb_id") and self.tmdb.is_configured():
+                    air = await self.tmdb.refresh_air_info(int(sub["tmdb_id"]))
+            except (TMDBError, KinopoiskError) as exc:
+                logger.info("Metadata refresh failed for %s: %s", title, exc.message)
+            if air:
+                meta = copy.deepcopy(sub.get("metadata") or {})
+                meta["next_episode_to_air"] = air.get("next_episode_to_air")
+                last = air.get("last_episode_to_air")
+                meta["last_episode_to_air"] = last or meta.get("last_episode_to_air")
+                meta["status_label"] = air.get("status_label") or meta.get("status_label")
+                # Keep the aired-episode map fresh so full-season packs are
+                # expanded to the number of episodes that have really aired.
+                if last and last.get("season_number") is not None and last.get("episode_number"):
+                    try:
+                        season_key = str(int(last["season_number"]))
+                        ep_no = int(last["episode_number"])
+                        airdates = meta.setdefault("season_episode_airdates", {})
+                        dates = list(airdates.get(season_key) or [])
+                        if len(dates) < ep_no:
+                            dates.extend([None] * (ep_no - len(dates)))
+                        if last.get("air_date"):
+                            dates[ep_no - 1] = last["air_date"]
+                            for idx in range(ep_no - 1):
+                                if dates[idx] is None:
+                                    dates[idx] = last["air_date"]
+                        airdates[season_key] = dates
+                        counts = meta.setdefault("season_episode_counts", {})
+                        counts[season_key] = max(int(counts.get(season_key) or 0), ep_no)
+                    except (TypeError, ValueError):
+                        pass
+                self.db.update_subscription(sub_id, {"metadata": meta})
+                sub["metadata"] = meta
 
         # 2. Search indexers.
         queries: list[str] = []

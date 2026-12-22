@@ -1,0 +1,588 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+import re
+from dataclasses import dataclass, field
+from datetime import date, datetime, timezone
+from typing import Any, Iterable
+from urllib.parse import quote, urljoin
+
+import httpx
+from bs4 import BeautifulSoup
+
+from .release_parser import (
+    QUALITY_LABELS,
+    QUALITY_RANK,
+    ParsedRelease,
+    detect_group,
+    detect_quality,
+    detect_source_type,
+    parse_release,
+)
+from .settings import SettingsService
+
+logger = logging.getLogger("serialhub.providers")
+
+USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0 Safari/537.36 SerialHub/1.0"
+)
+
+RU_MONTHS = {
+    "янв": 1,
+    "фев": 2,
+    "мар": 3,
+    "апр": 4,
+    "май": 5,
+    "мая": 5,
+    "июн": 6,
+    "июл": 7,
+    "авг": 8,
+    "сен": 9,
+    "окт": 10,
+    "ноя": 11,
+    "дек": 12,
+}
+
+
+class ProviderError(Exception):
+    pass
+
+
+def extract_info_hash(value: str | None) -> str | None:
+    if not value:
+        return None
+    match = re.search(r"xt=urn:btih:([A-Za-z0-9]{32,40})", value, flags=re.IGNORECASE)
+    return match.group(1).lower() if match else None
+
+
+def parse_size_to_bytes(text: str | None) -> int | None:
+    if not text:
+        return None
+    clean = text.replace("\xa0", " ").strip()
+    match = re.search(r"([\d.,]+)\s*([KMGTP]?i?B|B)\b", clean, flags=re.IGNORECASE)
+    if not match:
+        return None
+    try:
+        number = float(match.group(1).replace(",", "."))
+    except ValueError:
+        return None
+    unit = match.group(2).upper().replace("IB", "B")
+    power = {"B": 0, "KB": 1, "MB": 2, "GB": 3, "TB": 4, "PB": 5}.get(unit, 0)
+    return int(number * (1024**power))
+
+
+def format_size(size_bytes: int | None) -> str:
+    if not size_bytes:
+        return "—"
+    value = float(size_bytes)
+    for unit in ("Б", "КБ", "МБ", "ГБ", "ТБ"):
+        if value < 1024 or unit == "ТБ":
+            if unit == "Б":
+                return f"{int(value)} {unit}"
+            return f"{value:.2f} {unit}".replace(".", ",")
+        value /= 1024
+    return "—"
+
+
+def parse_rutor_date(text: str | None) -> str | None:
+    if not text:
+        return None
+    clean = re.sub(r"\s+", " ", text.replace("\xa0", " ")).strip()
+    today = date.today()
+    low = clean.lower()
+    if low.startswith("сегодня"):
+        return today.isoformat()
+    if low.startswith("вчера"):
+        return date.fromordinal(today.toordinal() - 1).isoformat()
+    match = re.match(r"(\d{1,2})\s+([A-Za-zА-Яа-яЁё]+)\s+(\d{2,4})", clean)
+    if not match:
+        return None
+    month = RU_MONTHS.get(match.group(2).lower()[:3])
+    if not month:
+        return None
+    year = int(match.group(3))
+    if year < 100:
+        year += 2000
+    try:
+        return date(year, month, int(match.group(1))).isoformat()
+    except ValueError:
+        return None
+
+
+def _prowlarr_date(value: Any) -> str | None:
+    if not value:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc).isoformat(timespec="seconds")
+    except ValueError:
+        return text
+
+
+@dataclass
+class Release:
+    id: str
+    source: str
+    source_label: str
+    title: str
+    url: str | None = None
+    magnet: str | None = None
+    download_url: str | None = None
+    info_hash: str | None = None
+    size_bytes: int | None = None
+    seeders: int = 0
+    leechers: int = 0
+    published_at: str | None = None
+    quality: str = "unknown"
+    source_type: str | None = None
+    group: str | None = None
+    parsed: ParsedRelease = field(default_factory=ParsedRelease)
+
+    @property
+    def score(self) -> int:
+        published_bonus = 0
+        if self.published_at:
+            try:
+                dt = datetime.fromisoformat(self.published_at.replace("Z", "+00:00"))
+                published_bonus = max(0, 9 - min(9, (datetime.now(timezone.utc) - dt.astimezone(timezone.utc)).days // 30))
+            except (ValueError, TypeError):
+                published_bonus = 0
+        return QUALITY_RANK.get(self.quality, 0) * 1_000_000 + min(self.seeders, 99_999) * 10 + published_bonus
+
+    @property
+    def fetch_url(self) -> str | None:
+        return self.magnet or self.download_url
+
+    def to_public(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "source": self.source,
+            "source_label": self.source_label,
+            "title": self.title,
+            "url": self.url,
+            "magnet": self.magnet,
+            "download_url": self.download_url,
+            "info_hash": self.info_hash,
+            "size_bytes": self.size_bytes,
+            "size": format_size(self.size_bytes),
+            "seeders": self.seeders,
+            "leechers": self.leechers,
+            "published_at": self.published_at,
+            "quality": self.quality,
+            "quality_label": QUALITY_LABELS.get(self.quality, self.quality),
+            "source_type": self.source_type,
+            "group": self.group,
+            "parsed": self.parsed.to_public(),
+            "score": self.score,
+        }
+
+
+def release_from_public(payload: dict[str, Any]) -> Release:
+    """Rebuild a Release from a client payload (used for manual grabs)."""
+    title = str(payload.get("title") or "").strip()
+    if not title:
+        raise ValueError("Не указано название раздачи")
+    source = str(payload.get("source") or "rutor").strip()[:32] or "rutor"
+    magnet = payload.get("magnet")
+    download_url = payload.get("download_url")
+    if magnet and not str(magnet).lower().startswith("magnet:"):
+        magnet = None
+    if download_url and not str(download_url).lower().startswith(("http://", "https://")):
+        download_url = None
+    if not magnet and not download_url:
+        raise ValueError("У раздачи нет magnet-ссылки или URL для скачивания")
+    raw_hash = str(payload.get("info_hash") or "").strip()
+    if re.fullmatch(r"[A-Za-z0-9]{32,40}", raw_hash):
+        # Clients echo back the bare hash from Release.to_public().
+        info_hash = raw_hash.lower()
+    else:
+        info_hash = extract_info_hash(raw_hash) or extract_info_hash(str(magnet or ""))
+    release_id = str(payload.get("id") or "").strip()
+    if not release_id:
+        digest = hashlib.sha1(f"{source}|{title}|{download_url or magnet}".encode()).hexdigest()[:20]
+        release_id = f"{source}:{digest}"
+    parsed = parse_release(title)
+    quality = str(payload.get("quality") or detect_quality(title))
+    if quality not in QUALITY_RANK:
+        quality = detect_quality(title)
+    size_bytes = payload.get("size_bytes")
+    try:
+        size_bytes = int(size_bytes) if size_bytes is not None else parse_size_to_bytes(payload.get("size"))
+    except (TypeError, ValueError):
+        size_bytes = None
+    return Release(
+        id=release_id[:200],
+        source=source,
+        source_label=str(payload.get("source_label") or source)[:80],
+        title=title[:500],
+        url=str(payload.get("url") or "")[:1000] or None,
+        magnet=str(magnet)[:4000] if magnet else None,
+        download_url=str(download_url)[:2000] if download_url else None,
+        info_hash=info_hash,
+        size_bytes=size_bytes,
+        seeders=max(0, int(payload.get("seeders") or 0)),
+        leechers=max(0, int(payload.get("leechers") or 0)),
+        published_at=payload.get("published_at"),
+        quality=quality,
+        source_type=payload.get("source_type") or detect_source_type(title),
+        group=payload.get("group") or detect_group(title),
+        parsed=parsed,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Rutor
+# ---------------------------------------------------------------------------
+
+
+def parse_rutor_html(html: str, base_url: str) -> list[Release]:
+    soup = BeautifulSoup(html, "html.parser")
+    base = base_url.rstrip("/") + "/"
+    releases: list[Release] = []
+    seen: set[str] = set()
+
+    for row in soup.select("#index tr.gai, #index tr.tum"):
+        cells = row.find_all("td", recursive=False)
+        if len(cells) < 4:
+            continue
+        title_link = row.select_one('a[href^="/torrent/"]')
+        if title_link is None:
+            continue
+        href = title_link.get("href") or ""
+        topic_match = re.search(r"/torrent/(\d+)", href)
+        if not topic_match:
+            continue
+        topic_id = topic_match.group(1)
+        if topic_id in seen:
+            continue
+        seen.add(topic_id)
+        title = title_link.get_text(" ", strip=True)
+        if not title:
+            continue
+
+        magnet_link = row.select_one('a[href^="magnet:"]')
+        magnet = str(magnet_link.get("href")).strip() if magnet_link else None
+        if magnet:
+            magnet = magnet.replace("&amp;", "&")
+        download_link = row.select_one('a[href*="/download/"]')
+        download_url = urljoin(base, str(download_link.get("href"))) if download_link and download_link.get("href") else None
+
+        size_text = cells[-2].get_text(" ", strip=True)
+        seeders_el = cells[-1].select_one("span.green")
+        leechers_el = cells[-1].select_one("span.red")
+        seeders = _first_int(seeders_el.get_text(" ", strip=True) if seeders_el else "")
+        leechers = _first_int(leechers_el.get_text(" ", strip=True) if leechers_el else "")
+        published_at = parse_rutor_date(cells[0].get_text(" ", strip=True))
+
+        releases.append(
+            Release(
+                id=f"rutor:{topic_id}",
+                source="rutor",
+                source_label="Rutor",
+                title=title,
+                url=urljoin(base, href),
+                magnet=magnet,
+                download_url=download_url,
+                info_hash=extract_info_hash(magnet),
+                size_bytes=parse_size_to_bytes(size_text),
+                seeders=seeders,
+                leechers=leechers,
+                published_at=published_at,
+                quality=detect_quality(title),
+                source_type=detect_source_type(title),
+                group=detect_group(title),
+                parsed=parse_release(title),
+            )
+        )
+    return releases
+
+
+def _first_int(text: str) -> int:
+    match = re.search(r"\d+", (text or "").replace("\xa0", " "))
+    return int(match.group(0)) if match else 0
+
+
+def _is_cloudflare_challenge(html: str) -> bool:
+    low = (html or "").lower()
+    return "just a moment" in low or "cf-chl" in low or "challenge-platform" in low
+
+
+class RutorProvider:
+    name = "rutor"
+    label = "Rutor"
+
+    def __init__(self, base_url: str, timeout: float = 20.0):
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+
+    async def search(self, query: str, client: httpx.AsyncClient | None = None) -> list[Release]:
+        query = query.strip()
+        if not query:
+            return []
+        url = f"{self.base_url}/search/0/16/000/0/{quote(query, safe='')}"
+        owns_client = client is None
+        http = client or httpx.AsyncClient(timeout=self.timeout, follow_redirects=True, headers={"User-Agent": USER_AGENT})
+        try:
+            response = await http.get(url, headers={"User-Agent": USER_AGENT})
+            if response.status_code == 403:
+                raise ProviderError("Rutor вернул ошибку 403 — вероятно, Cloudflare-проверка. Попробуйте другой адрес зеркала или Prowlarr.")
+            if response.status_code >= 400:
+                raise ProviderError(f"Rutor ответил ошибкой {response.status_code}")
+            html = response.text
+            if _is_cloudflare_challenge(html):
+                raise ProviderError("Rutor закрыт Cloudflare-проверкой. Укажите рабочее зеркало в настройках или используйте Prowlarr.")
+            return parse_rutor_html(html, self.base_url)
+        except httpx.TimeoutException as exc:
+            raise ProviderError("Rutor не ответил вовремя") from exc
+        except httpx.HTTPError as exc:
+            raise ProviderError(f"Не удалось подключиться к Rutor: {exc.__class__.__name__}") from exc
+        finally:
+            if owns_client:
+                await http.aclose()
+
+
+# ---------------------------------------------------------------------------
+# Prowlarr (optional)
+# ---------------------------------------------------------------------------
+
+
+def parse_prowlarr_results(items: Any) -> list[Release]:
+    if not isinstance(items, list):
+        raise ProviderError("Prowlarr вернул неожиданный формат ответа")
+    releases: list[Release] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        protocol = str(item.get("protocol") or "torrent").lower()
+        if protocol != "torrent":
+            continue
+        title = str(item.get("title") or "").strip()
+        if not title:
+            continue
+        info_hash = str(item.get("infoHash") or "").strip().lower() or None
+        raw_magnet = str(item.get("magnetUrl") or "").strip()
+        raw_guid = str(item.get("guid") or "").strip()
+        raw_download = str(item.get("downloadUrl") or "").strip()
+        if raw_magnet.lower().startswith("magnet:"):
+            magnet = raw_magnet
+        elif raw_guid.lower().startswith("magnet:"):
+            magnet = raw_guid
+        else:
+            magnet = None
+        if not info_hash:
+            info_hash = extract_info_hash(magnet)
+        if not magnet and info_hash:
+            magnet = f"magnet:?xt=urn:btih:{info_hash}&dn={quote(title)}"
+        download_url = None
+        if raw_download.lower().startswith(("http://", "https://")):
+            download_url = raw_download
+        elif raw_magnet.lower().startswith(("http://", "https://")):
+            download_url = raw_magnet
+        if not magnet and not download_url and raw_guid.lower().startswith(("http://", "https://")):
+            download_url = raw_guid
+        if not magnet and not download_url:
+            continue
+        info_url = str(item.get("infoUrl") or raw_guid or "").strip()
+        if not info_url.lower().startswith(("http://", "https://")):
+            info_url = ""
+        indexer = str(item.get("indexer") or "Prowlarr").strip()
+        indexer_id = item.get("indexerId")
+        if info_hash:
+            release_id = f"prowlarr:{info_hash}"
+        else:
+            digest = hashlib.sha1(f"{indexer_id}|{title}|{download_url or magnet}".encode()).hexdigest()[:20]
+            release_id = f"prowlarr:{digest}"
+        try:
+            seeders = max(0, int(item.get("seeders") or 0))
+            leechers = max(0, int(item.get("leechers") or 0))
+            size_bytes = int(item.get("size") or 0) or None
+        except (TypeError, ValueError):
+            seeders, leechers, size_bytes = 0, 0, None
+        releases.append(
+            Release(
+                id=release_id,
+                source="prowlarr",
+                source_label=f"Prowlarr · {indexer}"[:80],
+                title=title,
+                url=info_url or None,
+                magnet=magnet,
+                download_url=download_url,
+                info_hash=info_hash,
+                size_bytes=size_bytes,
+                seeders=seeders,
+                leechers=leechers,
+                published_at=_prowlarr_date(item.get("publishDate")),
+                quality=detect_quality(title),
+                source_type=detect_source_type(title),
+                group=detect_group(title),
+                parsed=parse_release(title),
+            )
+        )
+    return releases
+
+
+class ProwlarrProvider:
+    name = "prowlarr"
+    label = "Prowlarr"
+
+    def __init__(self, base_url: str, api_key: str, timeout: float = 30.0):
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+        self.timeout = timeout
+
+    async def search(self, query: str, client: httpx.AsyncClient | None = None) -> list[Release]:
+        query = query.strip()
+        if not query:
+            return []
+        url = f"{self.base_url}/api/v1/search"
+        params = {"query": query, "type": "search", "categories": "5000", "limit": "100"}
+        owns_client = client is None
+        http = client or httpx.AsyncClient(timeout=self.timeout, follow_redirects=True)
+        try:
+            response = await http.get(
+                url,
+                params=params,
+                headers={"X-Api-Key": self.api_key, "Accept": "application/json", "User-Agent": USER_AGENT},
+            )
+            if response.status_code == 401:
+                raise ProviderError("Prowlarr отклонил API-ключ (401)")
+            if response.status_code == 404:
+                raise ProviderError("Prowlarr не найден по указанному адресу (404)")
+            if response.status_code >= 400:
+                raise ProviderError(f"Prowlarr ответил ошибкой {response.status_code}")
+            try:
+                payload = response.json()
+            except ValueError as exc:
+                raise ProviderError("Prowlarr вернул не JSON") from exc
+            return parse_prowlarr_results(payload)
+        except httpx.TimeoutException as exc:
+            raise ProviderError("Prowlarr не ответил вовремя") from exc
+        except httpx.HTTPError as exc:
+            raise ProviderError(f"Не удалось подключиться к Prowlarr: {exc.__class__.__name__}") from exc
+        finally:
+            if owns_client:
+                await http.aclose()
+
+
+# ---------------------------------------------------------------------------
+# Aggregation
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class SearchOutcome:
+    releases: list[Release] = field(default_factory=list)
+    warnings: list[dict[str, str]] = field(default_factory=list)
+    providers: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    def to_public(self) -> dict[str, Any]:
+        return {
+            "results": [release.to_public() for release in self.releases],
+            "warnings": self.warnings,
+            "providers": self.providers,
+        }
+
+
+def _dedupe_key(release: Release) -> str:
+    if release.info_hash:
+        return f"hash:{release.info_hash.lower()}"
+    if release.source == "rutor":
+        return f"id:{release.id}"
+    return f"id:{release.id}"
+
+
+def dedupe_releases(releases: Iterable[Release]) -> list[Release]:
+    best: dict[str, Release] = {}
+    for release in releases:
+        key = _dedupe_key(release)
+        current = best.get(key)
+        if current is None or release.score > current.score:
+            best[key] = release
+    return list(best.values())
+
+
+class ProviderManager:
+    def __init__(self, settings: SettingsService):
+        self.settings = settings
+
+    async def search(
+        self,
+        queries: str | Iterable[str],
+        *,
+        timeout: float | None = None,
+    ) -> SearchOutcome:
+        if isinstance(queries, str):
+            query_list = [queries]
+        else:
+            query_list = list(queries)
+        cleaned: list[str] = []
+        seen_queries: set[str] = set()
+        for q in query_list:
+            q = (q or "").strip()
+            key = q.lower()
+            if q and key not in seen_queries:
+                seen_queries.add(key)
+                cleaned.append(q)
+        if not cleaned:
+            return SearchOutcome(providers={"rutor": {"configured": True, "ok": True, "count": 0}})
+
+        cfg = self.settings.effective()
+        rutor = RutorProvider(cfg["rutor_base_url"])
+        providers: list[tuple[str, Any]] = [("rutor", rutor)]
+        if cfg.get("prowlarr_url") and cfg.get("prowlarr_api_key"):
+            providers.append(("prowlarr", ProwlarrProvider(cfg["prowlarr_url"], cfg["prowlarr_api_key"])))
+
+        outcome = SearchOutcome()
+        statuses: dict[str, dict[str, Any]] = {
+            name: {"configured": True, "ok": True, "count": 0} for name, _ in providers
+        }
+        warning_messages: set[str] = set()
+
+        async with httpx.AsyncClient(
+            timeout=timeout or 25.0,
+            follow_redirects=True,
+            headers={"User-Agent": USER_AGENT},
+            limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+        ) as client:
+            tasks = []
+            for query in cleaned:
+                for name, provider in providers:
+                    tasks.append((name, self._run_provider(name, provider, query, client)))
+            results = await asyncio.gather(*(task for _, task in tasks), return_exceptions=True)
+
+        collected: list[Release] = []
+        for (name, _), result in zip(tasks, results):
+            if isinstance(result, Exception):
+                status = statuses[name]
+                status["ok"] = False
+                message = str(result) if isinstance(result, ProviderError) else f"{name}: {result.__class__.__name__}"
+                status["error"] = message
+                if message not in warning_messages:
+                    warning_messages.add(message)
+                    outcome.warnings.append({"source": name, "message": message})
+                continue
+            collected.extend(result)
+
+        outcome.releases = sorted(dedupe_releases(collected), key=lambda r: r.score, reverse=True)
+        for name in statuses:
+            statuses[name]["count"] = sum(1 for r in outcome.releases if r.source == name)
+        outcome.providers = statuses
+        return outcome
+
+    @staticmethod
+    async def _run_provider(name: str, provider: Any, query: str, client: httpx.AsyncClient) -> list[Release]:
+        try:
+            return await provider.search(query, client=client)
+        except ProviderError:
+            raise
+        except Exception as exc:  # defensive: a broken parser must not kill the whole search
+            logger.exception("Provider %s failed for query %r", name, query)
+            raise ProviderError(f"{provider.label}: внутренняя ошибка поиска ({exc.__class__.__name__})") from exc

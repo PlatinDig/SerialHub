@@ -1,0 +1,529 @@
+/* СериалХаб — экран «Настройки» */
+
+import { api, esc, icon, setLoading, toast } from "./core.js";
+import { on, refreshSettings, refreshStatus, state, updateChrome } from "./store.js";
+
+export function registerSettings(register) {
+  register("settings", {
+    title: "Настройки",
+    nav: "settings",
+    render: renderSettings,
+  });
+}
+
+const SECRET_FIELDS = ["qbittorrent_password", "tmdb_api_key", "prowlarr_api_key"];
+const SECRET_PLACEHOLDERS = {
+  qbittorrent_password: "Пароль WebUI qBittorrent",
+  tmdb_api_key: "API-ключ v3 или Read Access Token v4",
+  prowlarr_api_key: "API-ключ Prowlarr",
+};
+const TEST_SERVICES = [
+  { key: "qbittorrent", label: "Проверить qBittorrent" },
+  { key: "tmdb", label: "Проверить TMDB" },
+  { key: "rutor", label: "Проверить Rutor" },
+  { key: "prowlarr", label: "Проверить Prowlarr" },
+];
+
+function textField({ name, label, value = "", placeholder = "", hint = "", type = "text", span = false, secretSet = false, secret = false, clearable = false, autocomplete = "off", attrs = "" }) {
+  const id = `set-${name}`;
+  let labelRight = "";
+  if (secret) {
+    labelRight = `<span class="secret-set" data-secret-badge="${name}" ${secretSet ? "" : "hidden"}>${icon("shield")} Сохранён</span>`;
+  }
+  if (secret && clearable) {
+    labelRight = `<span style="display:inline-flex;align-items:center;gap:8px">${labelRight}<button class="btn btn-ghost btn-sm" type="button" data-clear-secret="${name}" ${secretSet ? "" : "hidden"} style="height:24px;padding:0 8px;font-size:11.5px">Очистить</button></span>`;
+  }
+  const input = secret
+    ? `<div class="input-group">
+         ${icon("lock")}
+         <input class="input input-action" id="${id}" name="${name}" type="password" value="" placeholder="${esc(secretSet ? "Сохранён — оставьте пустым, чтобы не менять" : placeholder)}" autocomplete="new-password" spellcheck="false" ${attrs}>
+         <button class="input-action-btn" type="button" data-toggle-secret="${name}" aria-label="Показать или скрыть значение" title="Показать или скрыть">${icon("eye")}</button>
+       </div>`
+    : `<input class="input" id="${id}" name="${name}" type="${type}" value="${esc(value)}" placeholder="${esc(placeholder)}" autocomplete="${autocomplete}" spellcheck="false" ${attrs}>`;
+  return `
+    <div class="field ${span ? "span-2" : ""}">
+      <label class="field-label" for="${id}"><span>${esc(label)}</span>${labelRight}</label>
+      ${input}
+      ${hint ? `<div class="field-hint">${hint}</div>` : ""}
+    </div>`;
+}
+
+function switchField({ name, label, text, checked }) {
+  return `
+    <label class="switch">
+      <input type="checkbox" name="${name}" ${checked ? "checked" : ""}>
+      <span class="switch-track"></span>
+      <span class="switch-text"><strong>${esc(label)}</strong><span>${esc(text)}</span></span>
+    </label>`;
+}
+
+function testRow(service, label) {
+  return `
+    <div style="display:flex;flex-direction:column;gap:2px">
+      <div>
+        <button class="btn btn-sm" type="button" data-test="${service}">${icon("wifi")} ${esc(label)}</button>
+      </div>
+      <div class="test-result" data-test-result="${service}" hidden></div>
+    </div>`;
+}
+
+function asideHtml(status) {
+  const qbit = status?.qbittorrent || {};
+  const tmdb = status?.tmdb || {};
+  const prowlarr = status?.prowlarr || {};
+  const monitor = status?.monitor || {};
+  const badge = (ok, okText, failText) =>
+    ok
+      ? `<span class="badge badge-green">${icon("check")} ${esc(okText)}</span>`
+      : `<span class="badge badge-red">${icon("x")} ${esc(failText)}</span>`;
+
+  return `
+    <section class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">Состояние сервисов</h2>
+        <button class="icon-btn" type="button" data-refresh-status title="Обновить состояние" aria-label="Обновить состояние">${icon("refresh")}</button>
+      </div>
+      <div class="aside-list">
+        <div class="aside-status-row"><span>qBittorrent</span><strong>${qbit.ok ? badge(true, qbit.version || "на связи", "") : badge(false, "", "нет связи")}</strong></div>
+        <div class="aside-status-row"><span>TMDB</span><strong>${badge(Boolean(tmdb.configured), "ключ задан", "нет ключа")}</strong></div>
+        <div class="aside-status-row"><span>Rutor</span><strong>${badge(true, "встроен", "")}</strong></div>
+        <div class="aside-status-row"><span>Prowlarr</span><strong>${prowlarr.configured ? badge(true, "подключён", "") : `<span class="badge">не настроен</span>`}</strong></div>
+        <div class="aside-status-row"><span>Автопроверки</span><strong>${badge(Boolean(monitor.enabled), `каждые ${Number(monitor.interval_minutes || 30)} мин`, "выключены")}</strong></div>
+      </div>
+      ${qbit.error ? `<div class="sub-error" style="margin-top:12px">${icon("alert-circle")}<span>${esc(qbit.error)}</span></div>` : ""}
+    </section>
+    <section class="panel">
+      <div class="panel-head"><h2 class="panel-title">Как это работает</h2></div>
+      <div class="aside-list">
+        <div class="aside-tip"><strong>qBittorrent.</strong> Включите WebUI: «Настройки → Веб-интерфейс». Если СериалХаб запущен в Docker, адрес локального qBittorrent — <code>http://host.docker.internal:8080</code>, а не <code>localhost</code>.</div>
+        <div class="aside-tip"><strong>Jellyfin.</strong> Укажите в qBittorrent папку сохранения, которую видит Jellyfin, и добавьте её как библиотеку «Сериалы». Новые файлы появятся после обновления библиотеки.</div>
+        <div class="aside-tip"><strong>TMDB.</strong> Бесплатный ключ выдаётся в личном кабинете <a class="link" href="https://www.themoviedb.org/settings/api" target="_blank" rel="noopener noreferrer">themoviedb.org → API</a>. Подойдёт ключ v3 или токен v4.</div>
+        <div class="aside-tip"><strong>Prowlarr.</strong> Необязателен: если он у вас есть, СериалХаб будет искать раздачи и через него, объединяя результаты с Rutor.</div>
+      </div>
+    </section>`;
+}
+
+async function renderSettings(root) {
+  let values;
+  try {
+    values = state.settings || (await refreshSettings());
+  } catch (err) {
+    root.innerHTML = `<div class="page-head"><div><div class="eyebrow">Система</div><h1>Настройки</h1></div></div><div class="error-box">${icon("alert-circle")}<span>${esc(err.message || "Не удалось загрузить настройки")}</span></div>`;
+    return () => {};
+  }
+  if (!state.status) {
+    try { await refreshStatus(); } catch { /* ignore */ }
+  }
+  const status = state.status || {};
+
+  const qbitSet = Boolean(values.qbittorrent_password_set);
+  const tmdbSet = Boolean(values.tmdb_api_key_set);
+  const prowlarrSet = Boolean(values.prowlarr_api_key_set);
+
+  root.innerHTML = `
+    <div class="page-head">
+      <div>
+        <div class="eyebrow">Система</div>
+        <h1>Настройки</h1>
+        <p>Подключение qBittorrent, ключ TMDB, источники раздач и расписание мониторинга. Пароли и ключи хранятся локально и не показываются после сохранения.</p>
+      </div>
+    </div>
+
+    <div class="settings-layout">
+      <form data-settings-form novalidate>
+        <section class="panel">
+          <div class="settings-section-head">
+            <div class="settings-section-icon">${icon("server")}</div>
+            <div>
+              <h2>qBittorrent</h2>
+              <p>Куда добавлять раздачи. Нужен включённый WebUI qBittorrent (обычно порт 8080).</p>
+            </div>
+          </div>
+          <div class="form-grid">
+            ${textField({ name: "qbittorrent_url", label: "Адрес WebUI", value: values.qbittorrent_url, placeholder: "http://localhost:8080", span: true, hint: "Полный URL с http:// или https://. В Docker для qBittorrent на хосте используйте <code>http://host.docker.internal:8080</code>." })}
+            ${textField({ name: "qbittorrent_username", label: "Логин", value: values.qbittorrent_username, placeholder: "admin", autocomplete: "username" })}
+            ${textField({ name: "qbittorrent_password", label: "Пароль", secret: true, clearable: true, secretSet: qbitSet, placeholder: SECRET_PLACEHOLDERS.qbittorrent_password })}
+            ${textField({ name: "qbittorrent_save_path", label: "Папка сохранения", value: values.qbittorrent_save_path, placeholder: "Например, /downloads/Сериалы", hint: "Путь на стороне qBittorrent. Пусто — папка по умолчанию из qBittorrent." })}
+            ${textField({ name: "qbittorrent_category", label: "Категория", value: values.qbittorrent_category, placeholder: "Сериалы", hint: "Создаётся автоматически, если её ещё нет." })}
+            ${textField({ name: "qbittorrent_tags", label: "Дополнительные теги", value: values.qbittorrent_tags, placeholder: "serialhub", hint: "Через запятую. Тег <code>serialhub</code> добавляется всегда, чтобы отслеживать прогресс." })}
+            <div class="field span-2">
+              ${switchField({ name: "qbittorrent_verify_ssl", label: "Проверять SSL-сертификат", text: "Отключите только если qBittorrent использует самоподписанный сертификат.", checked: Boolean(values.qbittorrent_verify_ssl) })}
+            </div>
+          </div>
+          <div style="margin-top:18px">${testRow("qbittorrent", "Проверить qBittorrent")}</div>
+        </section>
+
+        <section class="panel" style="margin-top:18px">
+          <div class="settings-section-head">
+            <div class="settings-section-icon" style="background:var(--blue-soft);color:var(--blue)">${icon("key")}</div>
+            <div>
+              <h2>TMDB</h2>
+              <p>Каталог российских сериалов, постеры, описания, сезоны и даты выхода новых серий.</p>
+            </div>
+          </div>
+          <div class="form-grid">
+            ${textField({ name: "tmdb_api_key", label: "API-ключ", secret: true, clearable: true, secretSet: tmdbSet, placeholder: SECRET_PLACEHOLDERS.tmdb_api_key, span: true, hint: `Подойдёт ключ v3 (32 символа) или Read Access Token v4 (начинается с <code>eyJ…</code>). Получить: <a class="link" href="https://www.themoviedb.org/settings/api" target="_blank" rel="noopener noreferrer">themoviedb.org/settings/api</a>. Без ключа работает только прямой поиск раздач.` })}
+          </div>
+          <div style="margin-top:18px">${testRow("tmdb", "Проверить TMDB")}</div>
+        </section>
+
+        <section class="panel" style="margin-top:18px">
+          <div class="settings-section-head">
+            <div class="settings-section-icon" style="background:var(--green-soft);color:var(--green)">${icon("magnet")}</div>
+            <div>
+              <h2>Источники раздач</h2>
+              <p>Rutor встроен и работает сразу. Prowlarr можно подключить как дополнительный источник.</p>
+            </div>
+          </div>
+          <div class="form-grid">
+            ${textField({ name: "rutor_base_url", label: "Адрес Rutor", value: values.rutor_base_url, placeholder: "https://rutor.info", span: true, hint: "Поиск идёт по категории «Наши сериалы». Если домен заблокирован, укажите рабочее зеркало." })}
+            ${textField({ name: "prowlarr_url", label: "Адрес Prowlarr", value: values.prowlarr_url, placeholder: "http://localhost:9696", hint: "Необязательно. Например, http://host.docker.internal:9696 из Docker." })}
+            ${textField({ name: "prowlarr_api_key", label: "API-ключ Prowlarr", secret: true, clearable: true, secretSet: prowlarrSet, placeholder: SECRET_PLACEHOLDERS.prowlarr_api_key, hint: "Находится в Prowlarr: Settings → General → API Key." })}
+          </div>
+          <div style="margin-top:18px;display:flex;gap:14px;flex-wrap:wrap">
+            ${testRow("rutor", "Проверить Rutor")}
+            ${testRow("prowlarr", "Проверить Prowlarr")}
+          </div>
+        </section>
+
+        <section class="panel" style="margin-top:18px">
+          <div class="settings-section-head">
+            <div class="settings-section-icon" style="background:var(--purple-soft);color:var(--purple)">${icon("bell")}</div>
+            <div>
+              <h2>Мониторинг</h2>
+              <p>Как часто СериалХаб проверяет подписки и ищет новые серии.</p>
+            </div>
+          </div>
+          <div class="form-grid">
+            <div class="field span-2">
+              ${switchField({ name: "monitor_enabled", label: "Автоматически проверять подписки", text: "Фоновые проверки по расписанию. Ручная кнопка «Проверить» работает в любом случае.", checked: Boolean(values.monitor_enabled) })}
+            </div>
+            ${textField({ name: "monitor_interval_minutes", label: "Интервал проверки, минут", value: values.monitor_interval_minutes, type: "number", hint: "От 5 до 1440 минут. Новое значение применяется без перезапуска.", attrs: 'min="5" max="1440" step="1" inputmode="numeric"' })}
+            ${textField({ name: "min_seeders_default", label: "Минимум сидеров для новых подписок", value: values.min_seeders_default, type: "number", hint: "От 0 до 1000. Можно изменить отдельно для каждой подписки.", attrs: 'min="0" max="1000" step="1" inputmode="numeric"' })}
+          </div>
+        </section>
+
+        <div class="settings-actions-bar">
+          <div data-dirty-note class="saved-note">${icon("check-circle")} Все изменения сохранены</div>
+          <div class="form-actions">
+            <button class="btn btn-ghost" type="button" data-reset-settings disabled>Сбросить</button>
+            <button class="btn btn-primary" type="submit" data-save-settings disabled>${icon("check")} Сохранить настройки</button>
+          </div>
+        </div>
+      </form>
+
+      <aside class="settings-aside" data-settings-aside>${asideHtml(status)}</aside>
+    </div>`;
+
+  const form = root.querySelector("[data-settings-form]");
+  const aside = root.querySelector("[data-settings-aside]");
+  const dirtyNote = root.querySelector("[data-dirty-note]");
+  const saveBtn = root.querySelector("[data-save-settings]");
+  const resetBtn = root.querySelector("[data-reset-settings]");
+  const clearSet = new Set();
+  let savedSnapshot = "";
+  let saving = false;
+
+  const inputOf = (name) => form.elements.namedItem(name);
+
+  const collect = () => {
+    const out = {};
+    for (const name of Object.keys(values)) {
+      if (SECRET_FIELDS.includes(name)) continue;
+      const el = inputOf(name);
+      if (!el) continue;
+      if (el.type === "checkbox") out[name] = el.checked;
+      else if (el.type === "number") out[name] = el.value === "" ? "" : Number(el.value);
+      else out[name] = String(el.value).trim();
+    }
+    return out;
+  };
+
+  const secretInputs = () => SECRET_FIELDS.map((name) => inputOf(name)).filter(Boolean);
+  const hasSecretInput = () => secretInputs().some((el) => el.value.trim() !== "");
+
+  const isDirty = () => JSON.stringify(collect()) !== savedSnapshot || clearSet.size > 0 || hasSecretInput();
+
+  const updateDirty = () => {
+    const dirty = isDirty();
+    saveBtn.disabled = !dirty || saving;
+    resetBtn.disabled = !dirty || saving;
+    if (dirty) {
+      dirtyNote.className = "dirty-note";
+      dirtyNote.innerHTML = `${icon("alert-triangle")} Есть несохранённые изменения`;
+    } else {
+      dirtyNote.className = "saved-note";
+      dirtyNote.innerHTML = `${icon("check-circle")} Все изменения сохранены`;
+    }
+  };
+
+  const setPlaceholder = (name) => {
+    const el = inputOf(name);
+    if (!el) return;
+    const flagName = `${name}_set`;
+    const stored = Boolean(values[flagName]);
+    if (clearSet.has(name)) {
+      el.placeholder = "Будет очищено после сохранения";
+    } else {
+      el.placeholder = stored ? "Сохранён — оставьте пустым, чтобы не менять" : SECRET_PLACEHOLDERS[name];
+    }
+  };
+
+  const updateSecretUi = () => {
+    for (const name of SECRET_FIELDS) {
+      const el = inputOf(name);
+      if (!el) continue;
+      const stored = Boolean(values[`${name}_set`]);
+      const badge = form.querySelector(`[data-secret-badge="${name}"]`);
+      const clearBtn = form.querySelector(`[data-clear-secret="${name}"]`);
+      if (badge) badge.hidden = !stored || clearSet.has(name);
+      if (clearBtn) {
+        clearBtn.hidden = !stored;
+        clearBtn.textContent = clearSet.has(name) ? "Вернуть" : "Очистить";
+      }
+      setPlaceholder(name);
+    }
+  };
+
+  const hydrateAside = () => {
+    aside.innerHTML = asideHtml(state.status || {});
+    const refreshBtn = aside.querySelector("[data-refresh-status]");
+    if (refreshBtn) {
+      refreshBtn.addEventListener("click", async () => {
+        await refreshStatus();
+        hydrateAside();
+      });
+    }
+  };
+  hydrateAside();
+
+  savedSnapshot = JSON.stringify(collect());
+  updateDirty();
+
+  form.addEventListener("input", (event) => {
+    const target = event.target;
+    if (target?.name && SECRET_FIELDS.includes(target.name) && target.value.trim() !== "") {
+      // Typing a new secret overrides a pending clear.
+      if (clearSet.has(target.name)) {
+        clearSet.delete(target.name);
+        updateSecretUi();
+      }
+    }
+    updateDirty();
+  });
+  form.addEventListener("change", updateDirty);
+
+  form.addEventListener("click", (event) => {
+    const toggle = event.target.closest("[data-toggle-secret]");
+    if (toggle) {
+      const el = inputOf(toggle.dataset.toggleSecret);
+      if (!el) return;
+      const reveal = el.type === "password";
+      el.type = reveal ? "text" : "password";
+      toggle.innerHTML = icon(reveal ? "eye-off" : "eye");
+      return;
+    }
+    const clearBtn = event.target.closest("[data-clear-secret]");
+    if (clearBtn) {
+      const name = clearBtn.dataset.clearSecret;
+      const el = inputOf(name);
+      if (clearSet.has(name)) {
+        clearSet.delete(name);
+        updateSecretUi();
+        updateDirty();
+      } else {
+        clearSet.add(name);
+        if (el) el.value = "";
+        updateSecretUi();
+        updateDirty();
+      }
+    }
+  });
+
+  form.addEventListener("focusout", (event) => {
+    const target = event.target;
+    if (!target?.name || !SECRET_FIELDS.includes(target.name)) return;
+    if (clearSet.has(target.name) && target.value.trim() !== "") {
+      clearSet.delete(target.name);
+      updateSecretUi();
+      updateDirty();
+    }
+  });
+
+  const validate = () => {
+    const data = collect();
+    for (const [name, value] of Object.entries(data)) {
+      if (typeof value === "string" && value === "" && ["qbittorrent_url", "rutor_base_url"].includes(name)) {
+        return { field: name, message: name === "qbittorrent_url" ? "Укажите адрес WebUI qBittorrent" : "Укажите адрес Rutor" };
+      }
+      if (typeof value === "string" && value !== "" && ["qbittorrent_url", "rutor_base_url", "prowlarr_url"].includes(name)) {
+        if (!/^https?:\/\/[^\s/]+/i.test(value)) {
+          return { field: name, message: "Адрес должен начинаться с http:// или https:// и содержать домен" };
+        }
+      }
+      if (name === "monitor_interval_minutes" && (value === "" || !Number.isFinite(value) || value < 5 || value > 1440)) {
+        return { field: name, message: "Интервал проверки должен быть числом от 5 до 1440 минут" };
+      }
+      if (name === "min_seeders_default" && (value === "" || !Number.isFinite(value) || value < 0 || value > 1000)) {
+        return { field: name, message: "Минимум сидеров должен быть числом от 0 до 1000" };
+      }
+    }
+    return null;
+  };
+
+  const clearFieldError = () => {
+    form.querySelectorAll(".field-error[data-client-error]").forEach((el) => el.remove());
+  };
+
+  const resetForm = () => {
+    clearFieldError();
+    clearSet.clear();
+    for (const [name, value] of Object.entries(values)) {
+      const el = inputOf(name);
+      if (!el) continue;
+      if (SECRET_FIELDS.includes(name)) {
+        el.value = "";
+        el.type = "password";
+        const toggle = form.querySelector(`[data-toggle-secret="${name}"]`);
+        if (toggle) toggle.innerHTML = icon("eye");
+      } else if (el.type === "checkbox") {
+        el.checked = Boolean(value);
+      } else {
+        el.value = value ?? "";
+      }
+    }
+    updateSecretUi();
+    updateDirty();
+  };
+
+  resetBtn.addEventListener("click", resetForm);
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    clearFieldError();
+    const problem = validate();
+    if (problem) {
+      const el = inputOf(problem.field);
+      const field = el?.closest(".field");
+      if (field) {
+        const note = document.createElement("div");
+        note.className = "field-error";
+        note.dataset.clientError = "1";
+        note.textContent = problem.message;
+        field.appendChild(note);
+      }
+      toast(problem.message, "error", 5500);
+      if (el) el.focus();
+      return;
+    }
+
+    const data = collect();
+    const body = {};
+    for (const [name, value] of Object.entries(data)) {
+      if (name.startsWith("qbittorrent_") && name.endsWith("_set")) continue;
+      if (name.startsWith("tmdb_api_key_")) continue;
+      if (name.startsWith("prowlarr_api_key_")) continue;
+      body[name] = value;
+    }
+    for (const name of SECRET_FIELDS) {
+      const el = inputOf(name);
+      if (el && el.value.trim() !== "") body[name] = el.value.trim();
+    }
+    body.clear_fields = Array.from(clearSet);
+
+    saving = true;
+    updateDirty();
+    setLoading(saveBtn, true, "Сохраняем…");
+    try {
+      const res = await api("/settings", { method: "PUT", body });
+      values = res.values;
+      state.settings = res.values;
+      clearSet.clear();
+      for (const name of SECRET_FIELDS) {
+        const el = inputOf(name);
+        if (el) {
+          el.value = "";
+          el.type = "password";
+          const toggle = form.querySelector(`[data-toggle-secret="${name}"]`);
+          if (toggle) toggle.innerHTML = icon("eye");
+        }
+      }
+      for (const name of ["qbittorrent_url", "rutor_base_url", "prowlarr_url", "monitor_interval_minutes", "min_seeders_default"]) {
+        const el = inputOf(name);
+        if (el) el.value = values[name] ?? "";
+      }
+      savedSnapshot = JSON.stringify(collect());
+      updateSecretUi();
+      saving = false;
+      setLoading(saveBtn, false);
+      updateDirty();
+      toast("Настройки сохранены", "success");
+      await refreshStatus();
+      updateChrome();
+      hydrateAside();
+    } catch (err) {
+      saving = false;
+      setLoading(saveBtn, false);
+      updateDirty();
+      toast(err.message || "Не удалось сохранить настройки", "error", 6500);
+    }
+  });
+
+  // Connection tests ------------------------------------------------------
+  const testOverrides = (service) => {
+    const data = collect();
+    const overrides = {};
+    if (service === "qbittorrent") {
+      overrides.qbittorrent_url = data.qbittorrent_url;
+      overrides.qbittorrent_username = data.qbittorrent_username;
+      overrides.qbittorrent_verify_ssl = data.qbittorrent_verify_ssl;
+      const pw = inputOf("qbittorrent_password")?.value.trim();
+      if (pw) overrides.qbittorrent_password = pw;
+    } else if (service === "tmdb") {
+      const key = inputOf("tmdb_api_key")?.value.trim();
+      if (key) overrides.tmdb_api_key = key;
+    } else if (service === "rutor") {
+      overrides.rutor_base_url = data.rutor_base_url;
+    } else if (service === "prowlarr") {
+      overrides.prowlarr_url = data.prowlarr_url;
+      const key = inputOf("prowlarr_api_key")?.value.trim();
+      if (key) overrides.prowlarr_api_key = key;
+    }
+    return overrides;
+  };
+
+  form.addEventListener("click", async (event) => {
+    const btn = event.target.closest("[data-test]");
+    if (!btn) return;
+    const service = btn.dataset.test;
+    const resultEl = form.querySelector(`[data-test-result="${service}"]`);
+    const showResult = (stateName, text) => {
+      if (!resultEl) return;
+      resultEl.hidden = false;
+      resultEl.className = `test-result ${stateName}`;
+      const ic = stateName === "ok" ? "check-circle" : stateName === "fail" ? "alert-circle" : null;
+      resultEl.innerHTML = ic ? `${icon(ic)}<span>${esc(text)}</span>` : `<span class="spinner spinner-sm"></span><span>${esc(text)}</span>`;
+    };
+    showResult("pending", "Проверяем подключение…");
+    setLoading(btn, true);
+    try {
+      const res = await api("/settings/test", { method: "POST", body: { service, overrides: testOverrides(service) } });
+      showResult(res.ok ? "ok" : "fail", res.message || (res.ok ? "Подключение работает" : "Проверка не удалась"));
+      if (res.ok && service === "qbittorrent") {
+        await refreshStatus();
+        hydrateAside();
+      }
+    } catch (err) {
+      showResult("fail", err.message || "Не удалось выполнить проверку");
+    } finally {
+      setLoading(btn, false);
+    }
+  });
+
+  // Keep the aside in sync when status changes elsewhere in the app.
+  const offStatus = on("status", () => hydrateAside());
+
+  return () => {
+    offStatus();
+  };
+}

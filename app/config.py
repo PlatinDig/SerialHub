@@ -1,0 +1,85 @@
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+APP_NAME = "СериалХаб"
+APP_VERSION = "1.0.0"
+
+QUALITY_VALUES = ("any", "2160p", "1080p", "720p", "sd")
+SECRET_FIELDS = ("qbittorrent_password", "tmdb_api_key", "prowlarr_api_key")
+BOOL_FIELDS = ("monitor_enabled", "qbittorrent_verify_ssl")
+INT_FIELDS = {"monitor_interval_minutes": (5, 1440), "min_seeders_default": (0, 1000)}
+
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "qbittorrent_url": "http://localhost:8080",
+    "qbittorrent_username": "admin",
+    "qbittorrent_password": "",
+    "qbittorrent_save_path": "",
+    "qbittorrent_category": "Сериалы",
+    "qbittorrent_tags": "serialhub",
+    "qbittorrent_verify_ssl": True,
+    "tmdb_api_key": "",
+    "rutor_base_url": "https://rutor.info",
+    "prowlarr_url": "",
+    "prowlarr_api_key": "",
+    "monitor_enabled": True,
+    "monitor_interval_minutes": 30,
+    "min_seeders_default": 1,
+}
+
+# Settings that live in the environment only and are never written to the DB.
+ENV_ONLY_FIELDS = ("database_path", "scheduler_enabled")
+
+
+def _env_bool(value: str | None, default: bool) -> bool:
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on", "да"}
+
+
+@dataclass
+class EnvConfig:
+    database_path: str = "./data/serialhub.db"
+    scheduler_enabled: bool = True
+    defaults: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_env(cls, environ: dict[str, str] | None = None) -> "EnvConfig":
+        env = os.environ if environ is None else environ
+        defaults = dict(DEFAULT_SETTINGS)
+        mapping = {
+            "QBITTORRENT_URL": ("qbittorrent_url", str),
+            "QBITTORRENT_USERNAME": ("qbittorrent_username", str),
+            "QBITTORRENT_PASSWORD": ("qbittorrent_password", str),
+            "QBITTORRENT_SAVE_PATH": ("qbittorrent_save_path", str),
+            "QBITTORRENT_CATEGORY": ("qbittorrent_category", str),
+            "QBITTORRENT_TAGS": ("qbittorrent_tags", str),
+            "RUTOR_BASE_URL": ("rutor_base_url", str),
+            "TMDB_API_KEY": ("tmdb_api_key", str),
+            "PROWLARR_URL": ("prowlarr_url", str),
+            "PROWLARR_API_KEY": ("prowlarr_api_key", str),
+        }
+        for env_key, (setting_key, caster) in mapping.items():
+            value = env.get(env_key)
+            if value is not None and value.strip() != "":
+                defaults[setting_key] = caster(value.strip())
+
+        if "QBITTORRENT_VERIFY_SSL" in env:
+            defaults["qbittorrent_verify_ssl"] = _env_bool(env.get("QBITTORRENT_VERIFY_SSL"), True)
+        if "MONITOR_ENABLED" in env:
+            defaults["monitor_enabled"] = _env_bool(env.get("MONITOR_ENABLED"), True)
+        if env.get("MONITOR_INTERVAL_MINUTES"):
+            try:
+                defaults["monitor_interval_minutes"] = int(env["MONITOR_INTERVAL_MINUTES"])
+            except ValueError:
+                pass
+
+        db_path = env.get("DATABASE_PATH", "./data/serialhub.db")
+        return cls(
+            database_path=str(Path(db_path).expanduser()),
+            scheduler_enabled=_env_bool(env.get("SCHEDULER_ENABLED"), True),
+            defaults=defaults,
+        )

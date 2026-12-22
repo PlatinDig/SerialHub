@@ -1,0 +1,723 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+from contextlib import asynccontextmanager, suppress
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from .config import APP_NAME, APP_VERSION, QUALITY_VALUES, SECRET_FIELDS, EnvConfig
+from .db import Database, utcnow
+from .monitor import (
+    AlreadyDownloadedError,
+    DuplicateSubscriptionError,
+    GrabError,
+    MonitorError,
+    MonitorService,
+    SubscriptionNotFoundError,
+)
+from .providers import (
+    ProwlarrProvider,
+    ProviderError,
+    ProviderManager,
+    Release,
+    RutorProvider,
+    SearchOutcome,
+    format_size,
+    release_from_public,
+)
+from .qbittorrent import QBittorrentClient, QBittorrentError
+from .release_parser import (
+    QUALITY_LABELS,
+    covered_episode_count,
+    format_ranges,
+    release_matches,
+)
+from .scheduler import scheduler_loop
+from .schemas import SettingsIn, SubscribeIn, SubscriptionPatch, TestConnectionIn
+from .settings import SettingsError, SettingsService
+from .tmdb import TMDBClient, TMDBError
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logger = logging.getLogger("serialhub")
+
+STATIC_DIR = Path(__file__).parent / "static"
+
+DOWNLOAD_STATE_LABELS = {
+    "pending": "Ожидает qBittorrent",
+    "downloading": "Скачивается",
+    "completed": "Скачано",
+    "paused": "На паузе",
+    "error": "Ошибка",
+    "moving": "Перемещение",
+    "not_found": "Не найдена в qBittorrent",
+}
+
+_COMPLETED_STATES = {
+    "uploading",
+    "stalledUP",
+    "forcedUP",
+    "queuedUP",
+    "checkingUP",
+    "pausedUP",
+    "stoppedUP",
+}
+_DOWNLOADING_STATES = {
+    "downloading",
+    "stalledDL",
+    "forcedDL",
+    "queuedDL",
+    "checkingDL",
+    "metaDL",
+    "allocating",
+    "forcedMetaDL",
+}
+
+
+def _download_status(download: dict[str, Any]) -> str:
+    state = str(download.get("qbit_state") or "")
+    if not state:
+        return "pending"
+    if state == "not_found":
+        return "not_found"
+    if state in _COMPLETED_STATES:
+        return "completed"
+    if state in {"error", "missingFiles"}:
+        return "error"
+    if state in {"pausedDL", "stoppedDL"}:
+        return "paused"
+    if state in _DOWNLOADING_STATES:
+        return "downloading"
+    if state == "moving":
+        return "moving"
+    return "completed" if float(download.get("qbit_progress") or 0) >= 1 else "downloading"
+
+
+def _download_status_label(download: dict[str, Any], status: str) -> str:
+    state = str(download.get("qbit_state") or "")
+    if status == "downloading" and state in {"stalledDL", "metaDL", "forcedMetaDL"}:
+        return "Ожидание сидов"
+    if status == "completed" and state in {"uploading", "stalledUP", "forcedUP"}:
+        return "Скачано · раздаётся"
+    return DOWNLOAD_STATE_LABELS.get(status, status)
+
+
+def serialize_download(download: dict[str, Any]) -> dict[str, Any]:
+    status = _download_status(download)
+    episodes = download.get("episodes") or []
+    progress = float(download.get("qbit_progress") or 0)
+    if status == "completed":
+        progress = 1.0
+    return {
+        "id": download.get("id"),
+        "subscription_id": download.get("subscription_id"),
+        "release_id": download.get("release_id"),
+        "info_hash": download.get("info_hash"),
+        "title": download.get("title"),
+        "source": download.get("source"),
+        "source_label": download.get("source_label"),
+        "url": download.get("url"),
+        "size_bytes": download.get("size_bytes"),
+        "size": format_size(download.get("size_bytes") or download.get("qbit_size")),
+        "quality": download.get("quality"),
+        "quality_label": QUALITY_LABELS.get(download.get("quality") or "unknown", download.get("quality") or ""),
+        "episodes": episodes,
+        "episodes_label": format_ranges(episodes) if episodes else "Без разбивки по сериям",
+        "added_at": download.get("added_at"),
+        "status": status,
+        "status_label": _download_status_label(download, status),
+        "qbit_state": download.get("qbit_state"),
+        "progress": round(progress, 4),
+        "downloaded": int(download.get("qbit_downloaded") or 0),
+        "downloaded_label": format_size(int(download.get("qbit_downloaded") or 0)) if download.get("qbit_downloaded") else None,
+        "eta": download.get("qbit_eta"),
+        "download_speed": download.get("qbit_dlspeed"),
+        "num_seeds": download.get("qbit_num_seeds"),
+        "qbit_updated_at": download.get("qbit_updated_at"),
+    }
+
+
+def serialize_subscription(
+    sub: dict[str, Any],
+    downloads: list[dict[str, Any]],
+    interval_minutes: int = 30,
+) -> dict[str, Any]:
+    own = [serialize_download(d) for d in downloads if d.get("subscription_id") == sub["id"]]
+    metadata = sub.get("metadata") or {}
+    last_checked = sub.get("last_checked_at")
+    next_check = None
+    if sub.get("monitored") and last_checked:
+        try:
+            dt = datetime.fromisoformat(last_checked.replace("Z", "+00:00"))
+            next_check = (dt + timedelta(minutes=interval_minutes)).isoformat(timespec="seconds")
+        except ValueError:
+            next_check = None
+    return {
+        "id": sub["id"],
+        "title": sub["title"],
+        "original_title": sub.get("original_title"),
+        "tmdb_id": sub.get("tmdb_id"),
+        "year": sub.get("year"),
+        "poster_path": sub.get("poster_path"),
+        "search_query": sub.get("search_query"),
+        "seasons": sub.get("seasons") or [],
+        "quality": sub.get("quality"),
+        "quality_label": QUALITY_LABELS.get(sub.get("quality") or "", sub.get("quality") or ""),
+        "min_seeders": sub.get("min_seeders"),
+        "monitored": bool(sub.get("monitored")),
+        "covered": sub.get("covered") or {},
+        "covered_episodes": covered_episode_count(sub.get("covered") or {}),
+        "metadata": metadata,
+        "next_episode": metadata.get("next_episode_to_air"),
+        "last_episode": metadata.get("last_episode_to_air"),
+        "status_label": metadata.get("status_label"),
+        "genres": metadata.get("genres") or [],
+        "overview": metadata.get("overview") or "",
+        "last_checked_at": last_checked,
+        "next_check_at": next_check,
+        "last_status": sub.get("last_status"),
+        "last_error": sub.get("last_error"),
+        "created_at": sub.get("created_at"),
+        "downloads": own,
+    }
+
+
+def series_metadata(details: dict[str, Any]) -> dict[str, Any]:
+    metadata = dict(details.get("metadata") or {})
+    metadata.update(
+        {
+            "next_episode_to_air": details.get("next_episode_to_air"),
+            "last_episode_to_air": details.get("last_episode_to_air"),
+            "status": details.get("status"),
+            "status_label": details.get("status_label"),
+            "genres": details.get("genres") or [],
+            "overview": details.get("overview") or "",
+            "networks": details.get("networks") or [],
+        }
+    )
+    return metadata
+
+
+def _filter_releases(
+    releases: list[Release],
+    *,
+    season: int | None = None,
+    quality: str | None = None,
+    min_seeders: int = 0,
+) -> list[Release]:
+    result: list[Release] = []
+    for release in releases:
+        if release.seeders < min_seeders:
+            continue
+        if season is not None and season not in release.parsed.seasons:
+            continue
+        if quality and quality not in {"all", "any"} and release.quality != quality:
+            continue
+        result.append(release)
+    return result
+
+
+def _apply_outcome_filters(
+    outcome: SearchOutcome,
+    *,
+    season: int | None = None,
+    quality: str | None = None,
+    min_seeders: int = 0,
+) -> SearchOutcome:
+    filtered = _filter_releases(outcome.releases, season=season, quality=quality, min_seeders=min_seeders)
+    providers = {name: dict(info) for name, info in outcome.providers.items()}
+    for name in providers:
+        providers[name]["count"] = sum(1 for r in filtered if r.source == name)
+    return SearchOutcome(releases=filtered, warnings=list(outcome.warnings), providers=providers)
+
+
+def _public_check(summary: dict[str, Any] | None) -> dict[str, Any] | None:
+    if summary is None:
+        return None
+    result = dict(summary)
+    result["grabbed"] = [serialize_download(item) for item in summary.get("grabbed") or []]
+    return result
+
+
+def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = None) -> FastAPI:
+    env = env or EnvConfig.from_env()
+    run_scheduler = env.scheduler_enabled if start_scheduler is None else start_scheduler
+
+    db = Database(env.database_path)
+    settings = SettingsService(db, env.defaults)
+    providers = ProviderManager(settings)
+    tmdb = TMDBClient(settings)
+    monitor = MonitorService(db, settings, providers, tmdb)
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        task: asyncio.Task | None = None
+        if run_scheduler:
+            task = asyncio.create_task(scheduler_loop(monitor), name="serialhub-scheduler")
+            logger.info("Scheduler started (interval is managed by settings)")
+        else:
+            logger.info("Scheduler disabled")
+        try:
+            yield
+        finally:
+            if task is not None:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+
+    application = FastAPI(
+        title=f"{APP_NAME} API",
+        version=APP_VERSION,
+        description="Поиск российских сериалов, скачивание через qBittorrent и авто-докачка новых серий.",
+        lifespan=lifespan,
+    )
+    application.state.env = env
+    application.state.db = db
+    application.state.settings = settings
+    application.state.providers = providers
+    application.state.tmdb = tmdb
+    application.state.monitor = monitor
+
+    @application.middleware("http")
+    async def security_headers(request: Request, call_next):
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
+        if request.url.path.startswith("/api/"):
+            response.headers.setdefault("Cache-Control", "no-store")
+        return response
+
+    api = APIRouter(prefix="/api")
+
+    # ------------------------------------------------------------------
+    # Health / status
+    # ------------------------------------------------------------------
+
+    @api.get("/health")
+    async def health() -> dict[str, Any]:
+        return {"status": "ok", "app": APP_NAME, "version": APP_VERSION}
+
+    @api.get("/status")
+    async def status() -> dict[str, Any]:
+        eff = settings.effective()
+
+        async def qbit_status() -> dict[str, Any]:
+            client = QBittorrentClient.from_settings(settings, timeout=3.0)
+            try:
+                info = await client.test_connection()
+                return {"configured": True, "ok": True, "version": info.get("version"), "error": None}
+            except QBittorrentError as exc:
+                return {"configured": True, "ok": False, "version": None, "error": str(exc)}
+
+        qbit = await qbit_status()
+        return {
+            "app": APP_NAME,
+            "version": APP_VERSION,
+            "qbittorrent": qbit,
+            "tmdb": {"configured": tmdb.is_configured()},
+            "rutor": {"configured": True, "base_url": eff.get("rutor_base_url")},
+            "prowlarr": {
+                "configured": bool(eff.get("prowlarr_url") and eff.get("prowlarr_api_key")),
+            },
+            "monitor": {
+                "enabled": bool(eff.get("monitor_enabled")),
+                "interval_minutes": int(eff.get("monitor_interval_minutes") or 30),
+            },
+            "scheduler_enabled": run_scheduler,
+        }
+
+    # ------------------------------------------------------------------
+    # Settings
+    # ------------------------------------------------------------------
+
+    @api.get("/settings")
+    async def get_settings() -> dict[str, Any]:
+        return {"values": settings.public()}
+
+    @api.put("/settings")
+    async def put_settings(body: SettingsIn) -> dict[str, Any]:
+        patch = body.model_dump(exclude_unset=True)
+        clear_fields = patch.pop("clear_fields", []) or []
+        try:
+            updated = settings.update(patch, clear_fields)
+        except SettingsError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"values": updated}
+
+    @api.post("/settings/test")
+    async def test_settings(body: TestConnectionIn) -> dict[str, Any]:
+        overrides = body.overrides or {}
+        if body.service == "qbittorrent":
+            try:
+                client = QBittorrentClient.from_settings(settings, overrides=overrides, timeout=8.0)
+                info = await client.test_connection()
+                return {
+                    "ok": True,
+                    "message": f"qBittorrent {info.get('version') or ''} на связи".strip(),
+                    **info,
+                }
+            except QBittorrentError as exc:
+                return {"ok": False, "message": str(exc)}
+            except Exception as exc:  # e.g. malformed URL
+                return {"ok": False, "message": f"Не удалось проверить qBittorrent: {exc}"}
+
+        if body.service == "tmdb":
+            key = str(overrides.get("tmdb_api_key") or "").strip() or None
+            if key is None and not tmdb.is_configured():
+                return {"ok": False, "message": "Сначала укажите API-ключ TMDB"}
+            try:
+                client = TMDBClient(settings, timeout=15.0, key_override=key)
+                info = await client.test_connection()
+                return {"ok": True, "message": info.get("message") or "TMDB доступен"}
+            except TMDBError as exc:
+                return {"ok": False, "message": exc.message}
+
+        if body.service == "rutor":
+            base = str(overrides.get("rutor_base_url") or "").strip() or str(
+                settings.effective().get("rutor_base_url") or ""
+            )
+            try:
+                releases = await RutorProvider(base, timeout=15.0).search("Мажор")
+                return {"ok": True, "message": f"Rutor доступен, найдено раздач по запросу «Мажор»: {len(releases)}"}
+            except ProviderError as exc:
+                return {"ok": False, "message": str(exc)}
+            except Exception as exc:
+                return {"ok": False, "message": f"Не удалось проверить Rutor: {exc}"}
+
+        if body.service == "prowlarr":
+            cfg = settings.effective()
+            base = str(overrides.get("prowlarr_url") or "").strip() or str(cfg.get("prowlarr_url") or "")
+            key = str(overrides.get("prowlarr_api_key") or "").strip() or str(cfg.get("prowlarr_api_key") or "")
+            if not base or not key:
+                return {"ok": False, "message": "Укажите URL Prowlarr и API-ключ"}
+            try:
+                releases = await ProwlarrProvider(base, key, timeout=20.0).search("Мажор")
+                return {"ok": True, "message": f"Prowlarr доступен, найдено раздач по запросу «Мажор»: {len(releases)}"}
+            except ProviderError as exc:
+                return {"ok": False, "message": str(exc)}
+            except Exception as exc:
+                return {"ok": False, "message": f"Не удалось проверить Prowlarr: {exc}"}
+
+        raise HTTPException(status_code=422, detail="Неизвестный сервис для проверки")
+
+    # ------------------------------------------------------------------
+    # Catalog (TMDB)
+    # ------------------------------------------------------------------
+
+    @api.get("/series/search")
+    async def series_search(
+        q: str | None = Query(default=None, max_length=200),
+        page: int = Query(default=1, ge=1, le=500),
+        sort: str = Query(default="popular"),
+    ) -> dict[str, Any]:
+        if not tmdb.is_configured():
+            raise HTTPException(
+                status_code=503,
+                detail="TMDB API-ключ не настроен. Добавьте ключ в «Настройках» или пользуйтесь поиском раздач.",
+            )
+        try:
+            return await tmdb.browse(q, page=page, sort=sort)
+        except TMDBError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    @api.get("/series/{tmdb_id}")
+    async def series_detail(tmdb_id: int) -> dict[str, Any]:
+        if not tmdb.is_configured():
+            raise HTTPException(status_code=503, detail="TMDB API-ключ не настроен.")
+        try:
+            details = await tmdb.get_series(tmdb_id)
+        except TMDBError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        tracked = next((s["id"] for s in db.list_subscriptions() if s.get("tmdb_id") == tmdb_id), None)
+        details["tracked_subscription_id"] = tracked
+        return details
+
+    @api.get("/series/{tmdb_id}/releases")
+    async def series_releases(tmdb_id: int) -> dict[str, Any]:
+        if not tmdb.is_configured():
+            raise HTTPException(status_code=503, detail="TMDB API-ключ не настроен.")
+        try:
+            details = await tmdb.get_series(tmdb_id)
+        except TMDBError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        names = [name for name in (details.get("title"), details.get("original_title")) if name]
+        queries: list[str] = []
+        for name in names:
+            if name.lower() not in {q.lower() for q in queries}:
+                queries.append(name)
+        outcome = await providers.search(queries)
+        relevant = [r for r in outcome.releases if release_matches(r.title, names)]
+        relevant_keys = {(r.id, r.info_hash) for r in relevant}
+        filtered = _apply_outcome_filters(outcome, season=None, quality=None, min_seeders=0)
+        filtered.releases = [r for r in filtered.releases if (r.id, r.info_hash) in relevant_keys]
+        for name in filtered.providers:
+            filtered.providers[name]["count"] = sum(1 for r in filtered.releases if r.source == name)
+        return {
+            "series": {"tmdb_id": details.get("tmdb_id"), "title": details.get("title")},
+            **filtered.to_public(),
+        }
+
+    # ------------------------------------------------------------------
+    # Direct torrent search
+    # ------------------------------------------------------------------
+
+    @api.get("/torrents/search")
+    async def torrents_search(
+        q: str = Query(min_length=1, max_length=200),
+        season: int | None = Query(default=None, ge=0, le=100),
+        quality: str | None = Query(default=None),
+        min_seeders: int = Query(default=0, ge=0, le=10000),
+    ) -> dict[str, Any]:
+        query = q.strip()
+        if not query:
+            raise HTTPException(status_code=422, detail="Пустой поисковый запрос")
+        outcome = await providers.search(query)
+        filtered = _apply_outcome_filters(outcome, season=season, quality=quality, min_seeders=min_seeders)
+        return {"query": query, **filtered.to_public()}
+
+    # ------------------------------------------------------------------
+    # Subscriptions & downloads
+    # ------------------------------------------------------------------
+
+    def _downloads_by_sub() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        return db.list_subscriptions(), db.list_downloads()
+
+    def _serialize_sub(sub: dict[str, Any], downloads: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        if downloads is None:
+            downloads = db.list_downloads(sub["id"])
+        interval = int(settings.effective().get("monitor_interval_minutes") or 30)
+        return serialize_subscription(sub, downloads, interval)
+
+    @api.get("/subscriptions")
+    async def list_subscriptions() -> dict[str, Any]:
+        qbit = await monitor.refresh_downloads()
+        subs, downloads = _downloads_by_sub()
+        interval = int(settings.effective().get("monitor_interval_minutes") or 30)
+        return {
+            "items": [serialize_subscription(sub, downloads, interval) for sub in subs],
+            "qbit": qbit,
+        }
+
+    @api.post("/subscriptions")
+    async def create_subscription(body: SubscribeIn) -> JSONResponse:
+        release: Release | None = None
+        if body.release is not None:
+            try:
+                release = release_from_public(body.release.model_dump())
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        payload = body.model_dump(exclude={"release"})
+        if body.tmdb_id is not None:
+            if not tmdb.is_configured():
+                raise HTTPException(status_code=400, detail="TMDB API-ключ не настроен.")
+            try:
+                details = await tmdb.get_series(int(body.tmdb_id))
+            except TMDBError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+            payload.update(
+                {
+                    "title": details["title"],
+                    "original_title": details.get("original_title"),
+                    "tmdb_id": details["tmdb_id"],
+                    "year": details.get("year"),
+                    "poster_path": details.get("poster_path"),
+                    "metadata": series_metadata(details),
+                }
+            )
+            if body.seasons is None and release is None:
+                season_numbers = [int(s["season_number"]) for s in details.get("seasons") or []]
+                payload["seasons"] = [max(season_numbers)] if season_numbers else []
+            if release is not None and release.quality in QUALITY_VALUES and body.quality == "1080p" and release.quality != "1080p":
+                # A manually picked release defines the sensible default quality.
+                payload["quality"] = release.quality if release.quality != "unknown" else "any"
+        elif release is not None:
+            # Manual pick: prefer the quality of the selected release unless the
+            # client explicitly set something else.
+            if body.quality == "1080p" and release.quality not in {"1080p", "unknown"}:
+                payload["quality"] = release.quality if release.quality in QUALITY_VALUES else "any"
+
+        try:
+            sub, created, summary = await monitor.create_subscription(payload, release)
+        except DuplicateSubscriptionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except AlreadyDownloadedError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except GrabError as exc:
+            raise HTTPException(status_code=502, detail=f"qBittorrent: {exc}") from exc
+        except MonitorError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        content = {
+            "subscription": _serialize_sub(sub),
+            "created": created,
+            "check": _public_check(summary),
+        }
+        return JSONResponse(status_code=201 if created else 200, content=content)
+
+    @api.post("/subscriptions/check-all")
+    async def check_all() -> dict[str, Any]:
+        summaries = await monitor.run_cycle(force=True)
+        await monitor.refresh_downloads(force=True)
+        return {
+            "checked": len(summaries),
+            "results": [_public_check(item) for item in summaries],
+        }
+
+    @api.get("/subscriptions/{sub_id}")
+    async def get_subscription(sub_id: int) -> dict[str, Any]:
+        sub = db.get_subscription(sub_id)
+        if not sub:
+            raise HTTPException(status_code=404, detail="Подписка не найдена")
+        return {"subscription": _serialize_sub(sub)}
+
+    @api.patch("/subscriptions/{sub_id}")
+    async def patch_subscription(sub_id: int, body: SubscriptionPatch) -> dict[str, Any]:
+        fields: dict[str, Any] = {}
+        if body.monitored is not None:
+            fields["monitored"] = body.monitored
+        if body.quality is not None:
+            if body.quality not in QUALITY_VALUES:
+                raise HTTPException(status_code=422, detail="Недопустимое значение качества")
+            fields["quality"] = body.quality
+        if body.min_seeders is not None:
+            fields["min_seeders"] = body.min_seeders
+        if body.seasons is not None:
+            fields["seasons"] = sorted({int(s) for s in body.seasons if int(s) >= 1})
+        sub = db.update_subscription(sub_id, fields)
+        if not sub:
+            raise HTTPException(status_code=404, detail="Подписка не найдена")
+        return {"subscription": _serialize_sub(sub)}
+
+    @api.delete("/subscriptions/{sub_id}")
+    async def delete_subscription(sub_id: int) -> dict[str, Any]:
+        async with monitor.lock:
+            sub = db.get_subscription(sub_id)
+            if not sub:
+                raise HTTPException(status_code=404, detail="Подписка не найдена")
+            db.delete_subscription(sub_id)
+            db.add_event(
+                "delete",
+                f"Отслеживание «{sub['title']}» удалено. Раздачи в qBittorrent не тронуты.",
+                None,
+            )
+        return {"ok": True}
+
+    @api.post("/subscriptions/{sub_id}/check")
+    async def check_subscription(sub_id: int) -> dict[str, Any]:
+        try:
+            summary = await monitor.check_subscription(sub_id, manual=True)
+        except SubscriptionNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        await monitor.refresh_downloads(force=True)
+        sub = db.get_subscription(sub_id)
+        return {
+            "check": _public_check(summary),
+            "subscription": _serialize_sub(sub) if sub else None,
+        }
+
+    @api.post("/subscriptions/{sub_id}/grab")
+    async def grab_for_subscription(sub_id: int, body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            release = release_from_public(body)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        try:
+            download = await monitor.grab_release(sub_id, release)
+        except SubscriptionNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except AlreadyDownloadedError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except GrabError as exc:
+            raise HTTPException(status_code=502, detail=f"qBittorrent: {exc}") from exc
+        sub = db.get_subscription(sub_id)
+        return {"download": serialize_download(download), "subscription": _serialize_sub(sub) if sub else None}
+
+    # ------------------------------------------------------------------
+    # Dashboard & journal
+    # ------------------------------------------------------------------
+
+    @api.get("/stats")
+    async def stats() -> dict[str, Any]:
+        qbit = await monitor.refresh_downloads()
+        subs = db.list_subscriptions()
+        downloads = db.list_downloads()
+        public_downloads = [serialize_download(d) for d in downloads]
+        downloading = sum(1 for d in public_downloads if d["status"] in {"downloading", "pending", "moving"})
+        completed = sum(1 for d in public_downloads if d["status"] == "completed")
+
+        today = datetime.now(timezone.utc).date().isoformat()
+        upcoming: list[dict[str, Any]] = []
+        for sub in subs:
+            ep = (sub.get("metadata") or {}).get("next_episode_to_air")
+            if ep and ep.get("air_date") and ep.get("air_date") >= today:
+                upcoming.append(
+                    {
+                        "subscription_id": sub["id"],
+                        "title": sub["title"],
+                        "poster_path": sub.get("poster_path"),
+                        "season_number": ep.get("season_number"),
+                        "episode_number": ep.get("episode_number"),
+                        "episode_name": ep.get("name") or "",
+                        "air_date": ep.get("air_date"),
+                    }
+                )
+        upcoming.sort(key=lambda item: item["air_date"])
+
+        return {
+            "subscriptions_total": len(subs),
+            "subscriptions_active": sum(1 for s in subs if s.get("monitored")),
+            "downloads_total": len(downloads),
+            "downloads_downloading": downloading,
+            "downloads_completed": completed,
+            "episodes_downloaded": sum(covered_episode_count(s.get("covered") or {}) for s in subs),
+            "upcoming": upcoming[:6],
+            "qbit": qbit,
+        }
+
+    @api.get("/events")
+    async def events(
+        limit: int = Query(default=50, ge=1, le=200),
+        subscription_id: int | None = Query(default=None),
+    ) -> dict[str, Any]:
+        return {"items": db.list_events(limit=limit, subscription_id=subscription_id)}
+
+    application.include_router(api)
+
+    # ------------------------------------------------------------------
+    # Static SPA
+    # ------------------------------------------------------------------
+
+    if STATIC_DIR.exists():
+        application.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    @application.get("/", include_in_schema=False)
+    async def index() -> FileResponse:
+        return FileResponse(STATIC_DIR / "index.html")
+
+    @application.get("/favicon.ico", include_in_schema=False)
+    async def favicon() -> FileResponse:
+        return FileResponse(STATIC_DIR / "favicon.svg", media_type="image/svg+xml")
+
+    return application
+
+
+def _load_local_env() -> None:
+    """Load a .env file next to the project root for local (non-Docker) runs.
+
+    Variables already present in the environment win over .env values.
+    """
+    try:
+        from dotenv import load_dotenv
+    except ImportError:  # pragma: no cover - python-dotenv ships with uvicorn[standard]
+        return
+    load_dotenv(Path(__file__).resolve().parent.parent / ".env", override=False)
+
+
+_load_local_env()
+app = create_app()

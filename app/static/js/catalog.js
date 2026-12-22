@@ -1,0 +1,644 @@
+/* СериалХаб — каталог российских сериалов (TMDB) и поиск раздач */
+
+import {
+  api,
+  debounce,
+  esc,
+  formatBytes,
+  formatDate,
+  icon,
+  parsedSummary,
+  pluralRu,
+  posterHtml,
+  qualityBadge,
+  toast,
+} from "./core.js";
+import { emit, on, refreshStatus, refreshSubscriptions, state } from "./store.js";
+import { openSeriesDetail } from "./series.js";
+import { openSubscribeModal } from "./subscribe.js";
+
+const catalogState = {
+  tab: "series",
+  query: "",
+  sort: "popular",
+  page: 1,
+  data: null,
+  loading: false,
+  error: null,
+  reqId: 0,
+};
+
+const torrentState = {
+  query: "",
+  season: "",
+  quality: "",
+  minSeeders: "",
+  data: null,
+  loading: false,
+  error: null,
+  searched: false,
+  reqId: 0,
+};
+
+const SUGGESTIONS = ["Мажор", "Хирург", "Первый отдел", "Полицейский с Рублёвки", "Кибердеревня", "Слово пацана"];
+
+/* ---------------------------------------------------------------------- */
+/* Helpers                                                                 */
+/* ---------------------------------------------------------------------- */
+
+function trackedMap() {
+  const map = new Map();
+  for (const sub of state.subscriptions?.items || []) {
+    if (sub.tmdb_id) map.set(Number(sub.tmdb_id), sub);
+  }
+  return map;
+}
+
+function downloadedSets() {
+  const ids = new Set();
+  const hashes = new Set();
+  for (const sub of state.subscriptions?.items || []) {
+    for (const dl of sub.downloads || []) {
+      if (dl.release_id) ids.add(dl.release_id);
+      if (dl.info_hash) hashes.add(dl.info_hash.toLowerCase());
+    }
+  }
+  return { ids, hashes, count: ids.size + hashes.size };
+}
+
+function isDownloaded(release, sets) {
+  return sets.ids.has(release.id) || Boolean(release.info_hash && sets.hashes.has(release.info_hash.toLowerCase()));
+}
+
+function seedersClass(n) {
+  if (n <= 0) return "seeders-zero";
+  if (n < 3) return "seeders-low";
+  return "seeders-strong";
+}
+
+function torrentRowHtml(r, sets) {
+  const downloaded = isDownloaded(r, sets);
+  const canGrab = Boolean(r.magnet || r.download_url);
+  const title = r.url
+    ? `<a class="torrent-title" href="${esc(r.url)}" target="_blank" rel="noopener noreferrer">${esc(r.title)}</a>`
+    : `<div class="torrent-title">${esc(r.title)}</div>`;
+  return `
+    <div class="torrent-row">
+      <div class="torrent-main">
+        ${title}
+        <div class="torrent-tags">
+          ${qualityBadge(r.quality, r.quality_label)}
+          ${r.parsed?.seasons?.length ? `<span class="badge">${esc(parsedSummary(r.parsed))}</span>` : `<span class="badge badge-amber">Сезон не распознан</span>`}
+          ${r.source_label ? `<span class="badge badge-blue">${esc(r.source_label)}</span>` : ""}
+          ${r.group ? `<span class="badge badge-purple">${esc(r.group)}</span>` : ""}
+          ${r.source_type ? `<span class="badge">${esc(r.source_type)}</span>` : ""}
+        </div>
+        <div class="torrent-meta">
+          <span>${icon("users")} <b class="${seedersClass(r.seeders)}">${Number(r.seeders || 0)}</b> сидов${r.leechers ? ` · ${Number(r.leechers)} пиров` : ""}</span>
+          <span>${icon("drive")} ${esc(r.size || formatBytes(r.size_bytes))}</span>
+          ${r.published_at ? `<span>${icon("calendar")} ${esc(formatDate(r.published_at, { short: true }))}</span>` : ""}
+        </div>
+      </div>
+      <div class="torrent-actions">
+        ${downloaded
+          ? `<span class="torrent-downloaded">${icon("check-circle")} Уже скачано</span>`
+          : canGrab
+            ? `<button class="btn btn-primary btn-sm" type="button" data-grab-release="${esc(r.id)}">${icon("download")} Скачать</button>`
+            : `<button class="btn btn-sm" type="button" disabled title="Нет magnet-ссылки или торрент-файла">${icon("download")} Недоступно</button>`}
+        ${r.url ? `<a class="icon-btn" href="${esc(r.url)}" target="_blank" rel="noopener noreferrer" title="Открыть на трекере">${icon("external")}</a>` : ""}
+      </div>
+    </div>`;
+}
+
+function providersSummary(providers) {
+  const parts = [];
+  for (const [name, info] of Object.entries(providers || {})) {
+    const label = name === "rutor" ? "Rutor" : name === "prowlarr" ? "Prowlarr" : name;
+    parts.push(`${label}: ${info.ok ? `${info.count} раздач` : "недоступен"}`);
+  }
+  return parts.join(" · ");
+}
+
+function warningsHtml(warnings) {
+  if (!warnings?.length) return "";
+  return `<div class="warn-box" style="margin-bottom:14px">${icon("alert-triangle")}<span>${warnings.map((w) => esc(w.message)).join("<br>")}</span></div>`;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Catalog view                                                            */
+/* ---------------------------------------------------------------------- */
+
+export function registerCatalogViews(register) {
+  register("catalog", {
+    title: "Каталог",
+    nav: "catalog",
+    render: renderCatalog,
+  });
+}
+
+async function renderCatalog(root, params) {
+  const wantedTab = params.tab === "torrents" ? "torrents" : "series";
+  catalogState.tab = wantedTab;
+  const cleanups = [];
+
+  if (!state.status) await refreshStatus();
+  if (!state.subscriptions) await refreshSubscriptions();
+
+  if (catalogState.tab === "torrents") {
+    if (params.q && params.q !== torrentState.query) {
+      torrentState.query = params.q;
+      torrentState.searched = true;
+      torrentState.data = null;
+    }
+    return renderTorrents(root, cleanups);
+  }
+  if (params.q) {
+    catalogState.query = params.q;
+    catalogState.page = 1;
+    catalogState.data = null;
+  }
+  return renderSeries(root, cleanups);
+}
+
+/* ---------- series tab ---------- */
+
+function renderSeries(root, cleanups) {
+  const tmdbReady = Boolean(state.status?.tmdb?.configured);
+
+  root.innerHTML = `
+    <div class="page-head">
+      <div>
+        <div class="eyebrow">Каталог</div>
+        <h1>Российские сериалы</h1>
+        <p>Найдите сериал в базе TMDB, посмотрите сезоны, даты выхода серий и раздачи на трекерах — и добавьте его в отслеживание.</p>
+      </div>
+    </div>
+    <div class="catalog-bar">
+      <div class="tabs" role="tablist">
+        <button class="tab active" type="button" data-catalog-tab="series">${icon("tv")} Сериалы TMDB</button>
+        <button class="tab" type="button" data-catalog-tab="torrents">${icon("magnet")} Поиск раздач</button>
+      </div>
+    </div>
+    <div data-series-panel></div>`;
+
+  root.querySelector('[data-catalog-tab="torrents"]').addEventListener("click", () => {
+    window.location.hash = "#/catalog?tab=torrents";
+  });
+
+  const panel = root.querySelector("[data-series-panel]");
+
+  if (!tmdbReady) {
+    panel.innerHTML = `
+      <div class="empty" style="padding:56px 24px">
+        <div class="empty-icon">${icon("key")}</div>
+        <h3>Для каталога нужен API-ключ TMDB</h3>
+        <p>Без ключа СериалХаб не может загрузить постеры, описания и даты выхода серий. Добавьте бесплатный ключ TMDB в настройках — или начните с поиска раздач, он работает сразу.</p>
+        <div class="form-actions" style="justify-content:center">
+          <a class="btn btn-primary" href="#/settings">${icon("key")} Открыть настройки</a>
+          <button class="btn" type="button" data-open-torrents>${icon("magnet")} Искать раздачи</button>
+        </div>
+      </div>`;
+    panel.querySelector("[data-open-torrents]").addEventListener("click", () => {
+      window.location.hash = "#/catalog?tab=torrents";
+    });
+    return (() => {})();
+  }
+
+  let { data, loading, error } = catalogState;
+  if (data && data.sort !== catalogState.sort) data = null;
+  if (data && data.query !== undefined && (data.query || "") !== catalogState.query.trim()) data = null;
+
+  panel.innerHTML = `
+    <form class="catalog-bar" data-series-search-form role="search">
+      <div class="input-group catalog-search">
+        ${icon("search")}
+        <input class="input" type="search" name="q" placeholder="Название сериала: «Мажор», «Слово пацана»…" value="${esc(catalogState.query)}" autocomplete="off" aria-label="Поиск сериалов в каталоге">
+      </div>
+      <div class="catalog-controls">
+        <select class="select" name="sort" aria-label="Сортировка">
+          <option value="popular" ${catalogState.sort === "popular" ? "selected" : ""}>По популярности</option>
+          <option value="new" ${catalogState.sort === "new" ? "selected" : ""}>Новые</option>
+          <option value="rating" ${catalogState.sort === "rating" ? "selected" : ""}>По рейтингу</option>
+        </select>
+        <button class="btn btn-primary" type="submit">${icon("search")} Найти</button>
+      </div>
+    </form>
+    <div data-series-results></div>
+    <div class="pagination" data-series-pagination hidden></div>`;
+
+  const form = panel.querySelector("[data-series-search-form]");
+  const results = panel.querySelector("[data-series-results]");
+  const pagination = panel.querySelector("[data-series-pagination]");
+  const input = form.querySelector('input[name="q"]');
+
+  const rerenderCards = () => {
+    if (!catalogState.data) return;
+    results.innerHTML = cardsHtml(catalogState.data.results || []);
+  };
+
+  const unbindCreated = on("subscription-created", rerenderCards);
+  const unbindUpdated = on("subscription-updated", rerenderCards);
+  cleanups.push(unbindCreated, unbindUpdated);
+  cleanups.push(() => {
+    catalogState.reqId += 1;
+  });
+
+  const doSearch = async ({ resetScroll = false } = {}) => {
+    const reqId = ++catalogState.reqId;
+    catalogState.loading = true;
+    catalogState.error = null;
+    renderSeriesResults(results, pagination, { loading: true, query: catalogState.query });
+    try {
+      const res = await api("/series/search", {
+        query: { q: catalogState.query.trim(), page: catalogState.page, sort: catalogState.sort },
+      });
+      if (reqId !== catalogState.reqId) return;
+      catalogState.data = res;
+      catalogState.loading = false;
+      catalogState.data.query = catalogState.query.trim();
+      renderSeriesResults(results, pagination, { data: res });
+      if (resetScroll) window.scrollTo({ top: 0, behavior: "smooth" });
+    } catch (err) {
+      if (reqId !== catalogState.reqId) return;
+      catalogState.loading = false;
+      catalogState.error = err;
+      renderSeriesResults(results, pagination, { error: err });
+    }
+  };
+  catalogState._search = doSearch;
+
+  const debouncedLive = debounce(() => {
+    if (!catalogState.query.trim()) {
+      catalogState.page = 1;
+      doSearch();
+    }
+  }, 400);
+
+  input.addEventListener("input", () => {
+    catalogState.query = input.value;
+    catalogState.page = 1;
+    if (input.value.trim().length === 0) debouncedLive();
+  });
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    catalogState.query = input.value;
+    catalogState.page = 1;
+    doSearch({ resetScroll: true });
+  });
+  form.querySelector('select[name="sort"]').addEventListener("change", (event) => {
+    catalogState.sort = event.target.value;
+    catalogState.page = 1;
+    doSearch({ resetScroll: true });
+  });
+
+  results.addEventListener("click", (event) => {
+    const card = event.target.closest("[data-series-id]");
+    if (card) openSeriesDetail(Number(card.dataset.seriesId));
+  });
+  pagination.addEventListener("click", (event) => {
+    const btn = event.target.closest("[data-page]");
+    if (!btn || btn.disabled) return;
+    catalogState.page = Number(btn.dataset.page);
+    doSearch({ resetScroll: true });
+  });
+
+  if (!data) {
+    doSearch();
+  } else {
+    renderSeriesResults(results, pagination, { data });
+  }
+
+  return () => {
+    for (const fn of cleanups) {
+      if (typeof fn === "function") fn();
+    }
+  };
+}
+
+function cardsHtml(items) {
+  const tracked = trackedMap();
+  if (!items.length) {
+    return `
+      <div class="empty">
+        <div class="empty-icon">${icon("search")}</div>
+        <h3>Ничего не нашлось</h3>
+        <p>TMDB не нашёл российских сериалов по этому запросу. Попробуйте другое название или поиск по раздачам.</p>
+      </div>`;
+  }
+  return `<div class="series-grid">${items
+    .map((item) => {
+      const sub = tracked.get(Number(item.tmdb_id));
+      const rating = Number(item.vote_average || 0);
+      const meta = [item.year || "год неизвестен", item.origin_country?.includes("RU") ? "Россия" : ""].filter(Boolean).join(" · ");
+      return `
+        <button class="series-card" type="button" data-series-id="${Number(item.tmdb_id)}" aria-label="${esc(item.title)}">
+          <div class="poster">
+            ${posterHtml(item.poster_path, item.title)}
+            <div class="poster-badges">
+              ${rating > 0 ? `<span class="rating-pill">${icon("star")} ${rating.toFixed(1)}</span>` : "<span></span>"}
+              ${sub ? `<span class="poster-tracked" title="Уже в подписках">${icon("check")} В подписках</span>` : ""}
+            </div>
+          </div>
+          <div class="series-card-body">
+            <div class="series-card-title">${esc(item.title)}</div>
+            <div class="series-card-meta">${esc(meta)}</div>
+            <div class="series-card-overview text-clamp-2">${esc(item.overview || "Описание пока не заполнено.")}</div>
+          </div>
+        </button>`;
+    })
+    .join("")}</div>`;
+}
+
+function renderSeriesResults(results, pagination, { loading, data, error, query }) {
+  if (loading) {
+    results.innerHTML = `<div class="series-grid">${Array.from({ length: 12 })
+      .map(
+        () => `<div class="skeleton-card"><div class="skel skel-poster"></div><div class="skel-lines"><div class="skel" style="height:14px;width:85%"></div><div class="skel" style="height:11px;width:45%"></div><div class="skel" style="height:11px;width:95%"></div></div></div>`
+      )
+      .join("")}</div>`;
+    pagination.hidden = true;
+    return;
+  }
+  if (error) {
+    results.innerHTML = `<div class="error-box">${icon("alert-circle")}<span>${esc(error.message || "Не удалось загрузить каталог")}</span></div>`;
+    pagination.hidden = true;
+    return;
+  }
+  if (!data) return;
+  const items = data.results || [];
+  const filteredNote = data.filtered_russian
+    ? ` · показаны только российские сериалы`
+    : "";
+  results.innerHTML = `
+    <div class="results-head">
+      <span>${data.filtered_russian ? "Найдено в TMDB" : "Популярные российские сериалы"}: <strong>${items.length}</strong> на странице${filteredNote}</span>
+      ${data.total_pages > 1 ? `<span>Страница ${data.page} из ${data.total_pages}</span>` : ""}
+    </div>
+    ${cardsHtml(items)}`;
+
+  if (data.total_pages > 1) {
+    pagination.hidden = false;
+    pagination.innerHTML = `
+      <button class="btn btn-sm" type="button" data-page="${data.page - 1}" ${data.page <= 1 ? "disabled" : ""}>${icon("chevron-left")} Назад</button>
+      <span class="pagination-info">${data.page} / ${data.total_pages}</span>
+      <button class="btn btn-sm" type="button" data-page="${data.page + 1}" ${data.page >= data.total_pages ? "disabled" : ""}>Вперёд ${icon("chevron-right")}</button>`;
+  } else {
+    pagination.hidden = true;
+    pagination.innerHTML = "";
+  }
+}
+
+/* ---------- torrents tab ---------- */
+
+function renderTorrents(root, cleanups) {
+  const initialQuery = torrentState.query || "";
+
+  root.innerHTML = `
+    <div class="page-head">
+      <div>
+        <div class="eyebrow">Раздачи</div>
+        <h1>Поиск раздач</h1>
+        <p>Прямой поиск по Rutor и подключённым источникам. Выберите выпуск и скачайте его в qBittorrent — с отслеживанием новых серий или разово.</p>
+      </div>
+    </div>
+
+    <div class="panel" style="padding:18px;margin-bottom:20px">
+      <div class="tabs" role="tablist" style="margin-bottom:16px">
+        <button class="tab" type="button" data-catalog-tab="series">${icon("tv")} Сериалы TMDB</button>
+        <button class="tab active" type="button" data-catalog-tab="torrents">${icon("magnet")} Поиск раздач</button>
+      </div>
+      <form class="torrent-search-bar" data-torrent-form role="search">
+        <div class="input-group">
+          ${icon("search")}
+          <input class="input" type="search" name="q" placeholder="Название сериала на трекерах: «Мажор», «Первый отдел»…" value="${esc(initialQuery)}" autocomplete="off" aria-label="Поиск раздач" required>
+        </div>
+        <button class="btn btn-primary" type="submit">${icon("search")} Найти раздачи</button>
+      </form>
+      <div class="torrent-filters">
+        <span class="filter-label">Сезон</span>
+        <select class="select" name="season" aria-label="Сезон">
+          <option value="">Любой</option>
+          ${Array.from({ length: 12 }, (_, i) => i + 1)
+            .map((n) => `<option value="${n}" ${String(torrentState.season) === String(n) ? "selected" : ""}>${n}</option>`)
+            .join("")}
+        </select>
+        <span class="filter-label">Качество</span>
+        <select class="select" name="quality" aria-label="Качество">
+          <option value="">Любое</option>
+          ${["2160p", "1080p", "720p", "sd"]
+            .map((q) => `<option value="${q}" ${torrentState.quality === q ? "selected" : ""}>${q === "sd" ? "SD" : q}</option>`)
+            .join("")}
+        </select>
+        <span class="filter-label">Мин. сидов</span>
+        <input class="input" type="number" name="minSeeders" min="0" max="10000" step="1" placeholder="0" value="${esc(torrentState.minSeeders)}" aria-label="Минимум сидеров">
+        <button class="btn btn-ghost btn-sm" type="button" data-reset-filters>${icon("x")} Сбросить</button>
+      </div>
+    </div>
+
+    <div data-torrent-results></div>`;
+
+  root.querySelector('[data-catalog-tab="series"]').addEventListener("click", () => {
+    window.location.hash = "#/catalog";
+  });
+
+  const form = root.querySelector("[data-torrent-form]");
+  const results = root.querySelector("[data-torrent-results]");
+  const seasonSel = root.querySelector('select[name="season"]');
+  const qualitySel = root.querySelector('select[name="quality"]');
+  const seedersInput = root.querySelector('input[name="minSeeders"]');
+  const input = form.querySelector('input[name="q"]');
+  let debounceTimer = null;
+
+  cleanups.push(() => {
+    torrentState.reqId += 1;
+    clearTimeout(debounceTimer);
+  });
+
+  const tracker = { timer: null };
+
+  const rerenderResults = () => {
+    if (!torrentState.searched) {
+      renderTorrentPlaceholder(results);
+      return;
+    }
+    renderTorrentsResults(results, {
+      loading: torrentState.loading,
+      data: torrentState.data,
+      error: torrentState.error,
+    });
+  };
+
+  const loadTorrents = async () => {
+    const query = torrentState.query.trim();
+    if (!query) {
+      torrentState.searched = false;
+      torrentState.data = null;
+      renderTorrentPlaceholder(results);
+      return;
+    }
+    const reqId = ++torrentState.reqId;
+    torrentState.loading = true;
+    torrentState.error = null;
+    torrentState.searched = true;
+    renderTorrentsResults(results, { loading: true });
+    try {
+      const res = await api("/torrents/search", {
+        query: {
+          q: query,
+          season: torrentState.season || undefined,
+          quality: torrentState.quality || undefined,
+          min_seeders: torrentState.minSeeders === "" ? undefined : torrentState.minSeeders,
+        },
+      });
+      if (reqId !== torrentState.reqId) return;
+      torrentState.data = res;
+      torrentState.loading = false;
+      renderTorrentsResults(results, { data: res });
+    } catch (err) {
+      if (reqId !== torrentState.reqId) return;
+      torrentState.loading = false;
+      torrentState.error = err;
+      renderTorrentsResults(results, { error: err, query });
+    }
+  };
+
+  const debouncedLoad = () => {
+    clearTimeout(tracker.timer);
+    tracker.timer = setTimeout(() => {
+      if (torrentState.searched || torrentState.query.trim()) loadTorrents();
+    }, 350);
+  };
+
+  const unbindSubs = [on("subscription-created", rerenderResults), on("subscription-updated", rerenderResults)];
+  cleanups.push(...unbindSubs);
+
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    torrentState.query = input.value;
+    if (!torrentState.query.trim()) {
+      input.focus();
+      toast("Введите название сериала для поиска", "info");
+      return;
+    }
+    loadTorrents();
+  });
+
+  seasonSel.addEventListener("change", () => {
+    torrentState.season = seasonSel.value;
+    if (torrentState.query.trim()) {
+      torrentState.searched = true;
+      loadTorrents();
+    }
+  });
+  qualitySel.addEventListener("change", () => {
+    torrentState.quality = qualitySel.value;
+    if (torrentState.query.trim()) {
+      torrentState.searched = true;
+      loadTorrents();
+    }
+  });
+  seedersInput.addEventListener("input", () => {
+    torrentState.minSeeders = seedersInput.value.trim();
+    if (torrentState.query.trim()) {
+      torrentState.searched = true;
+      debouncedLoad();
+    }
+  });
+  root.querySelector("[data-reset-filters]").addEventListener("click", () => {
+    seasonSel.value = "";
+    qualitySel.value = "";
+    seedersInput.value = "";
+    torrentState.season = "";
+    torrentState.quality = "";
+    torrentState.minSeeders = "";
+    if (torrentState.query.trim()) loadTorrents();
+  });
+
+  results.addEventListener("click", (event) => {
+    const suggestion = event.target.closest("[data-suggestion]");
+    if (suggestion) {
+      input.value = suggestion.dataset.suggestion;
+      torrentState.query = input.value;
+      loadTorrents();
+      return;
+    }
+    const grabBtn = event.target.closest("[data-grab-release]");
+    if (grabBtn) {
+      const release = (torrentState.data?.results || []).find((r) => r.id === grabBtn.dataset.grabRelease);
+      if (!release) return;
+      openSubscribeModal({
+        series: { title: torrentState.query.trim(), search_query: torrentState.query.trim() },
+        release,
+        presetTitle: torrentState.query.trim(),
+        presetQuery: torrentState.query.trim(),
+        onDone: async () => {
+          await refreshSubscriptions();
+          rerenderResults();
+        },
+      });
+      return;
+    }
+    const retry = event.target.closest("[data-retry]");
+    if (retry) loadTorrents();
+  });
+
+  // initial state
+  if (torrentState.searched) {
+    if (torrentState.loading) loadTorrents();
+    else renderTorrentsResults(results, { data: torrentState.data, error: torrentState.error });
+  } else {
+    renderTorrentPlaceholder(results);
+  }
+}
+
+function renderTorrentPlaceholder(results) {
+  results.innerHTML = `
+    <div class="empty">
+      <div class="empty-icon">${icon("magnet")}</div>
+      <h3>Найдите раздачи сериала</h3>
+      <p>Введите название так, как оно пишется на трекерах. Поиск идёт по категории «Наши сериалы» на Rutor и по Prowlarr, если он настроен.</p>
+      <div class="chip-row" style="justify-content:center">
+        ${SUGGESTIONS.map((s) => `<button class="chip" type="button" data-suggestion="${esc(s)}">${icon("search")} ${esc(s)}</button>`).join("")}
+      </div>
+    </div>`;
+}
+
+function renderTorrentsResults(container, { loading, data, error, query }) {
+  if (loading) {
+    container.innerHTML = `
+      <div class="dl-list" aria-live="polite">
+        ${[0, 1, 2, 3].map(() => `<div class="skel" style="height:98px;border-radius:16px"></div>`).join("")}
+      </div>
+      <div class="page-loading" style="min-height:80px"><div class="spinner"></div><span>Ищем раздачи на трекерах…</span></div>`;
+    return;
+  }
+  if (error) {
+    container.innerHTML = `
+      <div class="error-box" style="margin-bottom:14px">${icon("alert-circle")}<span>${esc(error.message || "Поиск раздач завершился ошибкой")}</span></div>
+      <button class="btn btn-sm" type="button" data-retry>${icon("refresh")} Повторить поиск</button>`;
+    return;
+  }
+  if (!data) return;
+  const results = data.results || [];
+  const sets = downloadedSets();
+  const summary = providersSummary(data.providers);
+  const filtersActive = catalogStateFilter();
+
+  container.innerHTML = `
+    ${warningsHtml(data.warnings)}
+    <div class="results-head">
+      <span>По запросу «<strong>${esc(data.query || query || "")}</strong>» найдено раздач: <strong>${results.length}</strong>${summary ? ` · ${esc(summary)}` : ""}${filtersActive ? " · с учётом фильтров" : ""}</span>
+      ${results.length ? `<span>Сортировка: качество, сиды, свежесть</span>` : ""}
+    </div>
+    ${results.length
+      ? `<div class="torrent-list">${results.map((r) => `<div data-torrent-id="${esc(r.id)}">${torrentRowHtml(r, sets)}</div>`).join("")}</div>`
+      : `<div class="empty">
+          <div class="empty-icon">${icon("search")}</div>
+          <h3>Подходящих раздач нет</h3>
+          <p>${filtersActive ? "Попробуйте снять фильтры по сезону, качеству или сидерам." : "Проверьте написание названия — на трекерах сериал может называться иначе. Например, без приставки или с латинским названием."}</p>
+        </div>`}`;
+}
+
+function catalogStateFilter() {
+  return Boolean(torrentState.season || torrentState.quality || torrentState.minSeeders);
+}

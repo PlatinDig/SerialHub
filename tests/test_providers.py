@@ -1,0 +1,537 @@
+from __future__ import annotations
+
+from datetime import date, timedelta
+
+import httpx
+import pytest
+
+from app.providers import (
+    ProviderError,
+    ProviderManager,
+    ProwlarrProvider,
+    Release,
+    RutorProvider,
+    SearchOutcome,
+    dedupe_releases,
+    extract_info_hash,
+    format_size,
+    parse_prowlarr_results,
+    parse_rutor_date,
+    parse_rutor_html,
+    parse_size_to_bytes,
+    release_from_public,
+)
+from app.settings import SettingsService
+
+HASH_A = "a" * 40
+HASH_B = "b" * 40
+
+
+RUTOR_HTML = f"""
+<html><body>
+<table id="index">
+  <tr class="gai">
+    <td>12 Дек 26</td>
+    <td><a href="/torrent/100">Мажор [S05] (2026) WEBRip 1080p от ExKinoRay</a></td>
+    <td><a href="magnet:?xt=urn:btih:{HASH_A}&amp;dn=major">M</a>
+        <a href="/download/100">D</a></td>
+    <td>1.50&nbsp;GB</td>
+    <td><span class="green">12</span> <span class="red">3</span></td>
+  </tr>
+  <tr class="tum">
+    <td>Вчера</td>
+    <td><a href="/torrent/200">Химкинские ведьмы [02x01-10 из 17] (2026) WEBRip 720p</a></td>
+    <td><a href="/download/200">D</a></td>
+    <td>2.4 GB</td>
+    <td><span class="green">5</span></td>
+  </tr>
+  <tr class="gai">
+    <td>12 Дек 26</td>
+    <td><a href="/torrent/100">Дубликат того же топика</a></td>
+    <td><a href="magnet:?xt=urn:btih:{HASH_B}">M</a></td>
+    <td>1 GB</td>
+    <td><span class="green">1</span></td>
+  </tr>
+  <tr class="gai">
+    <td>12 Дек 26</td>
+    <td><a href="/torrent/300">Без ссылок</a></td>
+    <td></td>
+    <td>1 GB</td>
+    <td><span class="green">1</span></td>
+  </tr>
+  <tr class="gai">
+    <td>12 Дек 26</td>
+    <td>Просто текст без ссылки</td>
+    <td></td>
+    <td>1 GB</td>
+    <td><span class="green">1</span></td>
+  </tr>
+  <tr class="tum">
+    <td>12 Дек 26</td>
+    <td><a href="/torrent/400">Сериал без magnet, только файл</a></td>
+    <td><a href="/download/400">D</a></td>
+    <td>700 MB</td>
+    <td><span class="green">0</span></td>
+  </tr>
+</table>
+</body></html>
+"""
+
+
+def test_extract_info_hash():
+    assert extract_info_hash(f"magnet:?xt=urn:btih:{HASH_A}&dn=x") == HASH_A
+    assert extract_info_hash(f"magnet:?xt=urn:btih:{HASH_B.upper()}") == HASH_B
+    # Base32 (32 chars) hashes are accepted as well.
+    assert extract_info_hash("magnet:?xt=urn:btih:" + "A" * 32) == "a" * 32
+    assert extract_info_hash("https://example.com/file.torrent") is None
+    assert extract_info_hash(None) is None
+    assert extract_info_hash("") is None
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("1.50 GB", int(1.5 * 1024**3)),
+        ("700 MB", 700 * 1024**2),
+        ("2,4 GB", int(2.4 * 1024**3)),
+        ("1.2\u00a0TB", int(1.2 * 1024**4)),
+        ("512 KB", 512 * 1024),
+        ("1024 B", 1024),
+        ("1.5 GiB", int(1.5 * 1024**3)),
+        ("без размера", None),
+        (None, None),
+    ],
+)
+def test_parse_size_to_bytes(text, expected):
+    assert parse_size_to_bytes(text) == expected
+
+
+def test_format_size():
+    assert format_size(None) == "—"
+    assert format_size(0) == "—"
+    assert format_size(512) == "512 Б"
+    assert format_size(1536) == "1,50 КБ"
+    assert format_size(1024**3) == "1,00 ГБ"
+
+
+def test_parse_rutor_date():
+    today = date.today()
+    assert parse_rutor_date("Сегодня 14:30") == today.isoformat()
+    assert parse_rutor_date("Вчера 09:12") == (today - timedelta(days=1)).isoformat()
+    assert parse_rutor_date("12 Дек 26") == "2026-12-12"
+    assert parse_rutor_date("5 мая 2024") == "2024-05-05"
+    assert parse_rutor_date("12 Дек 2024 10:00") == "2024-12-12"
+    assert parse_rutor_date("непонятно") is None
+    assert parse_rutor_date(None) is None
+
+
+def test_parse_rutor_html():
+    releases = parse_rutor_html(RUTOR_HTML, "https://rutor.info/")
+    by_id = {r.id: r for r in releases}
+    assert set(by_id) == {"rutor:100", "rutor:200", "rutor:300", "rutor:400"}
+
+    major = by_id["rutor:100"]
+    assert major.source == "rutor"
+    assert major.source_label == "Rutor"
+    assert major.title == "Мажор [S05] (2026) WEBRip 1080p от ExKinoRay"
+    assert major.url == "https://rutor.info/torrent/100"
+    assert major.magnet == f"magnet:?xt=urn:btih:{HASH_A}&dn=major"
+    assert major.info_hash == HASH_A
+    assert major.download_url == "https://rutor.info/download/100"
+    assert major.size_bytes == int(1.5 * 1024**3)
+    assert major.seeders == 12
+    assert major.leechers == 3
+    assert major.published_at == "2026-12-12"
+    assert major.quality == "1080p"
+    assert major.source_type == "WEBRip"
+    assert major.group == "ExKinoRay"
+    assert major.parsed.full_seasons == [5]
+    assert major.to_public()["quality_label"] == "1080p"
+    assert major.fetch_url == major.magnet
+
+    witches = by_id["rutor:200"]
+    assert witches.seeders == 5
+    assert witches.leechers == 0
+    assert witches.quality == "720p"
+    assert witches.magnet is None
+    assert witches.download_url == "https://rutor.info/download/200"
+    assert witches.parsed.ranges == [[2, 1, 10]]
+    assert witches.parsed.total_hint == 17
+    assert witches.fetch_url == witches.download_url
+    assert witches.published_at == (date.today() - timedelta(days=1)).isoformat()
+
+    fallback = by_id["rutor:400"]
+    assert fallback.magnet is None
+    assert fallback.info_hash is None
+    assert fallback.quality == "unknown"
+    assert fallback.size_bytes == 700 * 1024**2
+    assert fallback.leechers == 0
+
+    assert len(releases) == 4
+
+
+def test_dedupe_releases_prefers_higher_score():
+    low = Release(id="a", source="rutor", source_label="Rutor", title="x", quality="720p", seeders=5, info_hash=HASH_A)
+    high = Release(id="b", source="prowlarr", source_label="Prowlarr", title="x", quality="1080p", seeders=1, info_hash=HASH_A)
+    other = Release(id="c", source="rutor", source_label="Rutor", title="y", quality="1080p", seeders=9, info_hash=HASH_B)
+    result = dedupe_releases([low, high, other])
+    assert {r.id for r in result} == {"b", "c"}
+
+    # Releases without a hash are deduped by id.
+    x1 = Release(id="rutor:1", source="rutor", source_label="Rutor", title="x", quality="1080p", seeders=1)
+    x2 = Release(id="rutor:1", source="rutor", source_label="Rutor", title="x", quality="1080p", seeders=10)
+    assert [r.score for r in dedupe_releases([x1, x2])] == [x2.score]
+
+
+def test_release_from_public():
+    magnet = f"magnet:?xt=urn:btih:{HASH_A}&dn=major"
+    release = release_from_public(
+        {
+            "title": "Мажор [S05] (2026) WEBRip 1080p от ExKinoRay",
+            "magnet": magnet,
+            "source_label": "Rutor",
+            "seeders": "7",
+            "size": "1.50 GB",
+            "published_at": "2026-12-01",
+        }
+    )
+    assert release.id.startswith("rutor:")
+    assert release.info_hash == HASH_A
+    assert release.quality == "1080p"
+    assert release.seeders == 7
+    assert release.size_bytes == int(1.5 * 1024**3)
+    # Manual releases have no tracker URL but still can be fetched by magnet.
+    assert release.fetch_url == magnet
+    assert release.parsed.full_seasons == [5]
+
+    # Non-magnet strings are ignored, valid .torrent URLs are kept.
+    r2 = release_from_public({"title": "Мажор [S05] 2160p", "magnet": "http://not-a-magnet", "download_url": "https://x.test/1.torrent", "id": "rutor:1"})
+    assert r2.magnet is None
+    assert r2.id == "rutor:1"
+    assert r2.quality == "2160p"
+    assert r2.fetch_url == "https://x.test/1.torrent"
+
+    # A bare info hash (as returned by Release.to_public()) is accepted as-is.
+    r3 = release_from_public({"title": "Мажор [S05] 1080p", "magnet": magnet, "info_hash": HASH_B.upper()})
+    assert r3.info_hash == HASH_B
+    # Garbage info_hash is ignored and the magnet hash is used instead.
+    r4 = release_from_public({"title": "Мажор [S05] 1080p", "magnet": magnet, "info_hash": "not-a-hash"})
+    assert r4.info_hash == HASH_A
+
+    with pytest.raises(ValueError):
+        release_from_public({"title": "  ", "magnet": magnet})
+    with pytest.raises(ValueError):
+        release_from_public({"title": "Мажор [S05]", "magnet": "", "download_url": "ftp://x"})
+
+
+def test_parse_prowlarr_results():
+    items = [
+        {
+            "title": "Мажор [S05] (2026) WEB-DL 1080p",
+            "protocol": "torrent",
+            "infoHash": HASH_A.upper(),
+            "guid": "https://tracker.test/t/1",
+            "indexer": "Rutor",
+            "indexerId": 3,
+            "seeders": "15",
+            "leechers": 2,
+            "size": 2147483648,
+            "publishDate": "2026-12-01T10:00:00Z",
+            "infoUrl": "https://tracker.test/t/1",
+        },
+        {
+            # Magnet lives in guid; seeders cannot be parsed.
+            "title": "Химкинские ведьмы [S01] (2026) WEBRip 720p",
+            "protocol": "torrent",
+            "guid": f"magnet:?xt=urn:btih:{HASH_B}&dn=witches",
+            "indexer": "Kinozal",
+            "seeders": "n/a",
+            "size": 0,
+        },
+        {
+            # Only an HTTP .torrent URL is available.
+            "title": "Первый отдел [S01-05] (2020-2025) WEB-DLRip",
+            "protocol": "torrent",
+            "downloadUrl": "https://tracker.test/download/5",
+            "guid": "https://tracker.test/t/5",
+            "indexer": "Rutor",
+        },
+        {"title": "Usenet release", "protocol": "usenet", "guid": "https://x.test/1"},
+        {"title": "No links at all", "protocol": "torrent", "guid": "not a url"},
+        "garbage",
+    ]
+    releases = parse_prowlarr_results(items)
+    assert len(releases) == 3
+
+    first = releases[0]
+    assert first.id == f"prowlarr:{HASH_A}"
+    assert first.source == "prowlarr"
+    assert first.source_label == "Prowlarr · Rutor"
+    assert first.info_hash == HASH_A
+    assert first.magnet.startswith(f"magnet:?xt=urn:btih:{HASH_A}&dn=")
+    assert "WEB-DL%201080p" in first.magnet
+    assert first.url == "https://tracker.test/t/1"
+    assert first.seeders == 15
+    assert first.leechers == 2
+    assert first.size_bytes == 2147483648
+    assert first.published_at == "2026-12-01T10:00:00+00:00"
+    assert first.quality == "1080p"
+    assert first.parsed.full_seasons == [5]
+
+    second = releases[1]
+    assert second.info_hash == HASH_B
+    assert second.magnet.startswith("magnet:?xt=urn:btih:" + HASH_B)
+    assert second.seeders == 0
+    assert second.size_bytes is None
+    assert second.url is None
+
+    third = releases[2]
+    assert third.info_hash is None
+    assert third.download_url == "https://tracker.test/download/5"
+    assert third.url == "https://tracker.test/t/5"
+    assert third.id.startswith("prowlarr:")
+    assert third.parsed.full_seasons == [1, 2, 3, 4, 5]
+
+    with pytest.raises(ProviderError):
+        parse_prowlarr_results({"not": "a list"})
+
+
+@pytest.mark.asyncio
+async def test_rutor_provider_search_with_mock_transport():
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, text=RUTOR_HTML)
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        releases = await RutorProvider("https://mirror.test/").search("Мажор", client=client)
+
+    assert [r.id for r in releases] == ["rutor:100", "rutor:200", "rutor:300", "rutor:400"]
+    assert releases[0].url == "https://mirror.test/torrent/100"
+    assert releases[0].download_url == "https://mirror.test/download/100"
+    assert len(seen) == 1
+    assert str(seen[0].url).startswith("https://mirror.test/search/0/16/000/0/")
+    assert "User-Agent" in seen[0].headers
+
+
+@pytest.mark.asyncio
+async def test_rutor_provider_errors_and_empty_query():
+    assert await RutorProvider("https://rutor.test").search("   ") == []
+
+    def respond(status: int, text: str):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(status, text=text)
+
+        return httpx.MockTransport(handler)
+
+    async with httpx.AsyncClient(transport=respond(403, "Forbidden")) as client:
+        with pytest.raises(ProviderError, match="403"):
+            await RutorProvider("https://rutor.test").search("Мажор", client=client)
+
+    async with httpx.AsyncClient(transport=respond(503, "nope")) as client:
+        with pytest.raises(ProviderError, match="503"):
+            await RutorProvider("https://rutor.test").search("Мажор", client=client)
+
+    async with httpx.AsyncClient(transport=respond(200, "<title>Just a moment...</title>")) as client:
+        with pytest.raises(ProviderError, match="Cloudflare"):
+            await RutorProvider("https://rutor.test").search("Мажор", client=client)
+
+    def boom(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("no route", request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(boom)) as client:
+        with pytest.raises(ProviderError, match="ConnectError"):
+            await RutorProvider("https://rutor.test").search("Мажор", client=client)
+
+
+@pytest.mark.asyncio
+async def test_prowlarr_provider_search_with_mock_transport():
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "title": "Мажор [S05] (2026) WEB-DL 1080p",
+                    "protocol": "torrent",
+                    "infoHash": HASH_A,
+                    "indexer": "Rutor",
+                    "seeders": 4,
+                }
+            ],
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        releases = await ProwlarrProvider("https://prowlarr.test/", "secret-key").search("Мажор", client=client)
+
+    assert len(releases) == 1
+    assert releases[0].id == f"prowlarr:{HASH_A}"
+    assert len(seen) == 1
+    assert seen[0].headers["X-Api-Key"] == "secret-key"
+    assert dict(seen[0].url.params) == {"query": "Мажор", "type": "search", "categories": "5000", "limit": "100"}
+    assert seen[0].url.path == "/api/v1/search"
+
+
+@pytest.mark.asyncio
+async def test_prowlarr_provider_errors():
+    def respond(status: int, body: str = ""):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(status, text=body)
+
+        return httpx.MockTransport(handler)
+
+    async with httpx.AsyncClient(transport=respond(401)) as client:
+        with pytest.raises(ProviderError, match="401"):
+            await ProwlarrProvider("https://p.test", "bad").search("Мажор", client=client)
+
+    async with httpx.AsyncClient(transport=respond(404)) as client:
+        with pytest.raises(ProviderError, match="404"):
+            await ProwlarrProvider("https://p.test", "bad").search("Мажор", client=client)
+
+    async with httpx.AsyncClient(transport=respond(200, "not-json")) as client:
+        with pytest.raises(ProviderError, match="JSON"):
+            await ProwlarrProvider("https://p.test", "bad").search("Мажор", client=client)
+
+    async with httpx.AsyncClient(transport=respond(500)) as client:
+        with pytest.raises(ProviderError, match="500"):
+            await ProwlarrProvider("https://p.test", "bad").search("Мажор", client=client)
+
+
+# ---------------------------------------------------------------------------
+# ProviderManager aggregation
+# ---------------------------------------------------------------------------
+
+
+class _FakeSettings:
+    def __init__(self, **overrides):
+        self.values = {
+            "rutor_base_url": "https://rutor.test",
+            "prowlarr_url": "",
+            "prowlarr_api_key": "",
+        }
+        self.values.update(overrides)
+
+    def effective(self):
+        return dict(self.values)
+
+
+def _release(topic: int, title: str, quality: str = "1080p", seeders: int = 5, info_hash: str | None = None) -> Release:
+    return Release(
+        id=f"rutor:{topic}",
+        source="rutor",
+        source_label="Rutor",
+        title=title,
+        quality=quality,
+        seeders=seeders,
+        info_hash=info_hash or (f"{topic:040x}"),
+    )
+
+
+@pytest.mark.asyncio
+async def test_provider_manager_aggregates_dedupes_and_sorts(monkeypatch: pytest.MonkeyPatch):
+    calls: list[tuple[str, str]] = []
+    p1 = _release(1, "Мажор [S05] (2026) WEBRip 720p", quality="720p", seeders=50, info_hash=HASH_A)
+    p1_better = _release(2, "Мажор [S05] (2026) WEBRip 1080p", quality="1080p", seeders=1, info_hash=HASH_A)
+    p2 = _release(3, "Мажор [S04] (2025) WEB-DL 1080p", quality="1080p", seeders=30, info_hash=HASH_B)
+
+    async def fake_rutor_search(self, query, client=None):
+        calls.append(("rutor", query))
+        return [p1] if query == "Мажор" else [p1_better, p2]
+
+    monkeypatch.setattr(RutorProvider, "search", fake_rutor_search)
+
+    manager = ProviderManager(_FakeSettings())
+    outcome = await manager.search([" Мажор ", "мажор", "Мажор 2", ""])
+
+    # Duplicate queries (case-insensitive) and empty values are cleaned up.
+    assert calls == [("rutor", "Мажор"), ("rutor", "Мажор 2")]
+    # The 720p copy of hash A is deduped in favour of the 1080p copy.
+    assert [r.title for r in outcome.releases] == [
+        "Мажор [S04] (2025) WEB-DL 1080p",  # 30 seeders
+        "Мажор [S05] (2026) WEBRip 1080p",  # 1 seeder
+    ]
+    assert outcome.warnings == []
+    assert outcome.providers == {"rutor": {"configured": True, "ok": True, "count": 2}}
+    public = outcome.to_public()
+    assert len(public["results"]) == 2
+    assert public["results"][0]["quality_label"] == "1080p"
+    assert public["results"][0]["id"] == "rutor:3"
+
+
+@pytest.mark.asyncio
+async def test_provider_manager_reports_partial_and_total_failures(monkeypatch: pytest.MonkeyPatch):
+    async def fake_rutor(self, query, client=None):
+        return [_release(10, "Мажор [S05] (2026) WEBRip 1080p")]
+
+    async def fake_prowlarr_fail(self, query, client=None):
+        raise ProviderError("Prowlarr отклонил API-ключ (401)")
+
+    monkeypatch.setattr(RutorProvider, "search", fake_rutor)
+    monkeypatch.setattr(ProwlarrProvider, "search", fake_prowlarr_fail)
+
+    manager = ProviderManager(
+        _FakeSettings(prowlarr_url="https://p.test", prowlarr_api_key="key")
+    )
+    outcome = await manager.search("Мажор")
+    assert len(outcome.releases) == 1
+    assert outcome.providers["rutor"]["ok"] is True
+    assert outcome.providers["rutor"]["count"] == 1
+    assert outcome.providers["prowlarr"]["ok"] is False
+    assert outcome.providers["prowlarr"]["count"] == 0
+    assert outcome.warnings == [{"source": "prowlarr", "message": "Prowlarr отклонил API-ключ (401)"}]
+
+    async def fake_rutor_fail(self, query, client=None):
+        raise ProviderError("Rutor не ответил вовремя")
+
+    async def fake_prowlarr_fail2(self, query, client=None):
+        raise ProviderError("Prowlarr отклонил API-ключ (401)")
+
+    monkeypatch.setattr(RutorProvider, "search", fake_rutor_fail)
+    monkeypatch.setattr(ProwlarrProvider, "search", fake_prowlarr_fail2)
+    failing = await manager.search("Мажор")
+    assert failing.releases == []
+    assert {w["source"] for w in failing.warnings} == {"rutor", "prowlarr"}
+    assert all(info["ok"] is False for info in failing.providers.values())
+
+
+@pytest.mark.asyncio
+async def test_provider_manager_wraps_unexpected_errors(monkeypatch: pytest.MonkeyPatch):
+    async def crash(self, query, client=None):
+        raise ValueError("bad html")
+
+    monkeypatch.setattr(RutorProvider, "search", crash)
+    manager = ProviderManager(_FakeSettings())
+    outcome = await manager.search("Мажор")
+    assert outcome.releases == []
+    assert outcome.providers["rutor"]["ok"] is False
+    assert "ValueError" in outcome.providers["rutor"]["error"]
+    assert outcome.warnings and "ValueError" in outcome.warnings[0]["message"]
+
+    empty = await manager.search(["", "   "])
+    assert empty.releases == []
+    assert empty.providers == {"rutor": {"configured": True, "ok": True, "count": 0}}
+
+
+@pytest.mark.asyncio
+async def test_provider_manager_real_rutor_with_mock_transport(monkeypatch: pytest.MonkeyPatch):
+    """End-to-end through ProviderManager with only the HTTP layer mocked."""
+    real_search = RutorProvider.search
+
+    async def patched_search(self, query, client=None):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, text=RUTOR_HTML)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as mock_client:
+            return await real_search(self, query, client=mock_client)
+
+    monkeypatch.setattr(RutorProvider, "search", patched_search)
+    manager = ProviderManager(_FakeSettings())
+    outcome = await manager.search("Мажор")
+    assert [r.id for r in outcome.releases] == ["rutor:100", "rutor:200", "rutor:300", "rutor:400"]
+    # Sorted by quality rank then seeders: 1080p first, then 720p, then unknown.
+    assert [r.quality for r in outcome.releases] == ["1080p", "720p", "unknown", "unknown"]
+    assert outcome.providers["rutor"]["count"] == 4

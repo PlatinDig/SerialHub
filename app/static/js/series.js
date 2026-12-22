@@ -1,0 +1,332 @@
+/* СериалХаб — карточка сериала (детали TMDB + раздачи + сезоны) */
+
+import {
+  api,
+  backdropUrl,
+  describeAirDate,
+  esc,
+  formatBytes,
+  formatDate,
+  icon,
+  openModal,
+  parsedSummary,
+  pluralRu,
+  posterHtml,
+  qualityBadge,
+  toast,
+} from "./core.js";
+import { emit, refreshSubscriptions, state } from "./store.js";
+import { openSubscribeModal } from "./subscribe.js";
+
+function localToday() {
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+function seedersClass(n) {
+  if (n <= 0) return "seeders-zero";
+  if (n < 3) return "seeders-low";
+  return "seeders-strong";
+}
+
+function trackedSubFor(tmdbId) {
+  return (state.subscriptions?.items || []).find((s) => Number(s.tmdb_id) === Number(tmdbId)) || null;
+}
+
+function episodeItemHtml(ep, today) {
+  const future = Boolean(ep.air_date && ep.air_date > today);
+  const dateLabel = ep.air_date ? formatDate(ep.air_date, { short: true }) : "дата неизвестна";
+  return `
+    <div class="episode-item ${future ? "is-future" : "is-aired"}">
+      <div class="episode-top"><span>Серия ${esc(ep.episode_number)}</span><span>${esc(dateLabel)}</span></div>
+      <div class="episode-name" title="${esc(ep.name || "")}">${esc(ep.name || "Без названия")}</div>
+    </div>`;
+}
+
+export function openSeriesDetail(tmdbId) {
+  const entry = openModal({
+    size: "modal-xl",
+    label: "Сериал",
+    html: `
+      <button class="icon-btn detail-close" type="button" data-close-modal aria-label="Закрыть">${icon("x")}</button>
+      <div data-detail-root>
+        <div class="detail-hero">
+          <div class="skel" style="width:150px;aspect-ratio:2/3;border-radius:16px;flex:none"></div>
+          <div class="detail-info" style="display:flex;flex-direction:column;gap:10px">
+            <div class="skel" style="height:26px;width:60%"></div>
+            <div class="skel" style="height:14px;width:35%"></div>
+            <div class="skel" style="height:14px;width:90%"></div>
+            <div class="skel" style="height:14px;width:80%"></div>
+            <div class="skel" style="height:14px;width:50%"></div>
+          </div>
+        </div>
+        <div class="detail-body"><div class="page-loading" style="min-height:160px"><div class="spinner"></div><span>Загружаем данные сериала…</span></div></div>
+      </div>`,
+    onMount({ modal, close }) {
+      const root = modal.querySelector("[data-detail-root]");
+      let details = null;
+      let selectedSeason = null;
+
+      const syncTracked = () => {
+        if (!details) return;
+        const sub = trackedSubFor(details.tmdb_id);
+        const btn = root.querySelector("[data-track-btn]");
+        if (!btn) return;
+        if (sub) {
+          btn.className = "btn btn-success";
+          btn.innerHTML = `${icon("check")} ${sub.monitored ? "Уже отслеживается" : "Подписка приостановлена"} · настроить`;
+          btn.dataset.mode = "edit";
+          btn.dataset.subId = String(sub.id);
+        } else {
+          btn.className = "btn btn-primary";
+          btn.innerHTML = `${icon("bell")} Отслеживать сериал`;
+          btn.dataset.mode = "create";
+          delete btn.dataset.subId;
+        }
+      };
+
+      const renderEpisodes = () => {
+        const wrap = root.querySelector("[data-episodes-wrap]");
+        const seasonInfo = (details.seasons || []).find((s) => Number(s.season_number) === Number(selectedSeason));
+        if (!wrap || !seasonInfo) return;
+        const episodes = seasonInfo.episodes || [];
+        const today = localToday();
+        const airedCount = episodes.filter((ep) => !ep.air_date || ep.air_date <= today).length;
+        wrap.innerHTML = episodes.length
+          ? `<div class="episode-list">${episodes.map((ep) => episodeItemHtml(ep, today)).join("")}</div>
+             <div class="field-hint" style="margin-top:10px">Вышло серий: ${airedCount} из ${episodes.length}${seasonInfo.air_date ? ` · премьера ${esc(formatDate(seasonInfo.air_date, { short: true }))}` : ""}</div>`
+          : `<div class="field-hint">${esc(seasonInfo.overview || "Список серий этого сезона пока недоступен.")}</div>`;
+        root.querySelectorAll("[data-series-season]").forEach((chip) => {
+          chip.classList.toggle("active", Number(chip.dataset.seriesSeason) === Number(selectedSeason));
+        });
+      };
+
+      const renderTrackedNote = (sub) => {
+        const box = root.querySelector("[data-tracked-note]");
+        if (!box) return;
+        if (sub) {
+          box.hidden = false;
+          box.innerHTML = `${icon("check-circle")}<span>В подписках: ${esc(pluralLabel(sub))} · скачано серий: ${sub.covered_episodes}${sub.next_episode?.air_date ? ` · следующая серия ${esc(formatDate(sub.next_episode.air_date, { short: true }))}` : ""}</span>`;
+        } else {
+          box.hidden = true;
+          box.innerHTML = "";
+        }
+      };
+
+      const pluralLabel = (sub) => {
+        const seasons = sub.seasons || [];
+        if (!seasons.length) return "все сезоны";
+        if (seasons.length === 1) return `сезон ${seasons[0]}`;
+        return `сезоны ${seasons.join(", ")}`;
+      };
+
+      const renderDetails = () => {
+        const d = details;
+        const backdrop = backdropUrl(d.backdrop_path, "w1280");
+        const seasons = (d.seasons || []).slice().sort((a, b) => Number(a.season_number) - Number(b.season_number));
+        const facts = [];
+        if (d.year) facts.push(`<span class="badge">${d.year}</span>`);
+        if (d.status_label) facts.push(`<span class="badge badge-blue">${esc(d.status_label)}</span>`);
+        if (d.number_of_seasons) facts.push(`<span class="badge">${d.number_of_seasons} ${pluralRu(d.number_of_seasons, "сезон", "сезона", "сезонов")}</span>`);
+        if (d.number_of_episodes) facts.push(`<span class="badge">${d.number_of_episodes} ${pluralRu(d.number_of_episodes, "серия", "серии", "серий")}</span>`);
+        if (d.vote_average) facts.push(`<span class="badge badge-amber">${icon("star")} ${Number(d.vote_average).toFixed(1)}</span>`);
+        (d.genres || []).slice(0, 4).forEach((g) => facts.push(`<span class="badge">${esc(g)}</span>`));
+
+        const nextEp = d.next_episode_to_air;
+        const nextLine = nextEp
+          ? `<div class="sub-next ${nextEp.air_date === localToday() ? "is-today" : ""}" style="margin-bottom:14px">${icon("calendar")}<span>Следующая серия: <strong>С${esc(nextEp.season_number)}E${esc(String(nextEp.episode_number).padStart(2, "0"))}</strong>${nextEp.name ? ` — ${esc(nextEp.name)}` : ""} · ${esc(describeAirDate(nextEp.air_date))}${nextEp.air_date ? ` (${esc(formatDate(nextEp.air_date, { short: true }))})` : ""}</span></div>`
+          : "";
+
+        root.innerHTML = `
+          <div class="detail-hero">
+            ${backdrop ? `<div class="detail-backdrop" style="background-image:url('${esc(backdrop)}')"></div>` : ""}
+            <div class="detail-poster">${posterHtml(d.poster_path, d.title)}</div>
+            <div class="detail-info">
+              <h2>${esc(d.title)}</h2>
+              ${d.original_title && d.original_title !== d.title ? `<div class="detail-original">${esc(d.original_title)}${d.networks?.length ? ` · ${esc(d.networks.join(", "))}` : ""}</div>` : d.networks?.length ? `<div class="detail-original">${esc(d.networks.join(", "))}</div>` : ""}
+              <div class="detail-facts">${facts.join("")}</div>
+              <p class="detail-overview">${esc(d.overview || "Описание пока не заполнено на русском языке.")}</p>
+              <div class="hero-actions">
+                <button class="btn btn-primary" type="button" data-track-btn data-mode="create">${icon("bell")} Отслеживать сериал</button>
+                <a class="btn btn-ghost" href="https://www.themoviedb.org/tv/${Number(d.tmdb_id)}?language=ru-RU" target="_blank" rel="noopener noreferrer">${icon("external")} TMDB</a>
+              </div>
+              <div class="info-box" data-tracked-note hidden style="margin-top:14px;padding:10px 12px;font-size:12.5px"></div>
+            </div>
+          </div>
+          <div class="detail-body">
+            ${nextLine}
+            <section>
+              <div class="detail-section-head">
+                <h3>Сезоны и серии</h3>
+                <span class="muted">${seasons.length ? `Сезонов: ${seasons.length}` : ""}</span>
+              </div>
+              ${seasons.length
+                ? `<div class="season-chips" style="margin-bottom:14px">${seasons
+                    .map(
+                      (s) =>
+                        `<button type="button" class="season-chip" data-series-season="${Number(s.season_number)}">Сезон ${Number(s.season_number)}${s.episode_count ? ` <small>${Number(s.episode_count)}</small>` : ""}</button>`
+                    )
+                    .join("")}</div>
+                   <div data-episodes-wrap></div>`
+                : `<div class="field-hint">Информация о сезонах пока недоступна.</div>`}
+            </section>
+            <section>
+              <div class="detail-section-head">
+                <h3>Раздачи на трекерах</h3>
+                <span class="muted" data-releases-meta>Ищем подходящие раздачи…</span>
+              </div>
+              <div data-releases-wrap>
+                <div class="dl-list">
+                  ${[0, 1, 2].map(() => `<div class="skel" style="height:82px;border-radius:16px"></div>`).join("")}
+                </div>
+              </div>
+            </section>
+          </div>`;
+
+        selectedSeason = seasons.length ? Number(seasons[seasons.length - 1].season_number) : null;
+        renderEpisodes();
+        syncTracked();
+        renderTrackedNote(trackedSubFor(d.tmdb_id));
+
+        root.querySelectorAll("[data-series-season]").forEach((chip) => {
+          chip.addEventListener("click", () => {
+            selectedSeason = Number(chip.dataset.seriesSeason);
+            renderEpisodes();
+          });
+        });
+
+        root.querySelector("[data-track-btn]").addEventListener("click", () => {
+          const sub = trackedSubFor(d.tmdb_id);
+          openSubscribeModal({
+            series: d,
+            existing: sub,
+            onDone: async () => {
+              await refreshSubscriptions();
+              syncTracked();
+              renderTrackedNote(trackedSubFor(d.tmdb_id));
+              renderReleases();
+            },
+          });
+        });
+      };
+
+      const renderReleases = (data, error) => {
+        const wrap = root.querySelector("[data-releases-wrap]");
+        const meta = root.querySelector("[data-releases-meta]");
+        if (!wrap) return;
+        if (error) {
+          if (meta) meta.textContent = "";
+          wrap.innerHTML = `<div class="error-box">${icon("alert-circle")}<span>${esc(error.message || "Не удалось загрузить раздачи")}</span></div>`;
+          return;
+        }
+        const releases = data?.results || [];
+        const downloads = trackedSubFor(details.tmdb_id)?.downloads || [];
+        const downloadedIds = new Set(downloads.map((x) => x.release_id));
+        const downloadedHashes = new Set(downloads.map((x) => (x.info_hash || "").toLowerCase()).filter(Boolean));
+        const warnings = data?.warnings || [];
+
+        if (meta) {
+          const parts = Object.entries(data?.providers || {}).map(([name, info]) => `${name === "rutor" ? "Rutor" : name === "prowlarr" ? "Prowlarr" : name}: ${info.ok ? info.count : "ошибка"}`);
+          meta.textContent = releases.length ? `Подходящих раздач: ${releases.length}${parts.length ? ` · ${parts.join(" · ")}` : ""}` : "";
+        }
+
+        const warningsHtml = warnings.length
+          ? `<div class="warn-box" style="margin-bottom:12px">${icon("alert-triangle")}<span>${warnings.map((w) => esc(w.message)).join("<br>")}</span></div>`
+          : "";
+
+        if (!releases.length) {
+          wrap.innerHTML = `${warningsHtml}
+            <div class="empty" style="padding:30px 20px">
+              <div class="empty-icon">${icon("search")}</div>
+              <h3>Раздачи не найдены</h3>
+              <p>На Rutor не нашлось подходящих раздач по названию сериала. Попробуйте поиск по раздачам вручную — возможно, сериал записан там иначе.</p>
+              <button class="btn btn-soft btn-sm" type="button" data-goto-torrents>${icon("magnet")} Искать в раздачах</button>
+            </div>`;
+        } else {
+          wrap.innerHTML = `${warningsHtml}<div class="detail-releases">${releases
+            .map((r) => {
+              const downloaded = downloadedIds.has(r.id) || (r.info_hash && downloadedHashes.has(r.info_hash.toLowerCase()));
+              return `
+              <div class="torrent-row" style="padding:13px 14px">
+                <div class="torrent-main">
+                  <div class="torrent-title">${esc(r.title)}</div>
+                  <div class="torrent-tags">
+                    ${qualityBadge(r.quality, r.quality_label)}
+                    ${r.parsed?.seasons?.length ? `<span class="badge">${esc(parsedSummary(r.parsed))}</span>` : ""}
+                    ${r.source_label ? `<span class="badge">${esc(r.source_label)}</span>` : ""}
+                    ${r.group ? `<span class="badge">${esc(r.group)}</span>` : ""}
+                  </div>
+                  <div class="torrent-meta">
+                    <span>${icon("users")} <b class="${seedersClass(r.seeders)}">${r.seeders}</b> сидов</span>
+                    <span>${icon("drive")} ${esc(r.size || formatBytes(r.size_bytes))}</span>
+                    ${r.published_at ? `<span>${icon("calendar")} ${esc(formatDate(r.published_at, { short: true, year: false }))}</span>` : ""}
+                  </div>
+                </div>
+                <div class="torrent-actions">
+                  ${downloaded
+                    ? `<span class="torrent-downloaded">${icon("check-circle")} Уже скачано</span>`
+                    : `<button class="btn btn-primary btn-sm" type="button" data-grab-release="${esc(r.id)}">${icon("download")} Скачать</button>`}
+                  ${r.url ? `<a class="icon-btn" href="${esc(r.url)}" target="_blank" rel="noopener noreferrer" title="Открыть на трекере">${icon("external")}</a>` : ""}
+                </div>
+              </div>`;
+            })
+            .join("")}</div>`;
+        }
+
+        const byId = new Map(releases.map((r) => [r.id, r]));
+        wrap.querySelectorAll("[data-grab-release]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const release = byId.get(btn.dataset.grabRelease);
+            if (!release) return;
+            openSubscribeModal({
+              series: details,
+              release,
+              onDone: async () => {
+                await refreshSubscriptions();
+                renderReleases(data);
+                renderTrackedNote(trackedSubFor(details.tmdb_id));
+                syncTracked();
+              },
+            });
+          });
+        });
+        const goto = wrap.querySelector("[data-goto-torrents]");
+        if (goto) {
+          goto.addEventListener("click", () => {
+            close();
+            window.location.hash = `#/catalog?tab=torrents&q=${encodeURIComponent(details.title)}`;
+          });
+        }
+      };
+
+      (async () => {
+        try {
+          details = await api(`/series/${Number(tmdbId)}`);
+          if (!modal.isConnected) return;
+          if (!state.subscriptions) await refreshSubscriptions();
+          renderDetails();
+        } catch (err) {
+          if (!modal.isConnected) return;
+          root.innerHTML = `<div class="detail-body"><div class="error-box">${icon("alert-circle")}<span>${esc(err.message || "Не удалось загрузить сериал")}</span></div></div>`;
+          return;
+        }
+        try {
+          const releases = await api(`/series/${Number(tmdbId)}/releases`);
+          if (!modal.isConnected) return;
+          renderReleases(releases);
+        } catch (err) {
+          if (!modal.isConnected) return;
+          renderReleases(null, err);
+        }
+      })();
+    },
+  });
+  return entry;
+}
+
+/* Re-export for other modules that show a quick toast after an action. */
+export function notify(text, type = "info") {
+  toast(text, type);
+  emit("refresh");
+}

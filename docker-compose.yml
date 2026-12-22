@@ -1,0 +1,26 @@
+services:
+  serialhub:
+    build: .
+    container_name: serialhub
+    restart: unless-stopped
+    ports:
+      - "${SERIALHUB_PORT:-8088}:8000"
+    volumes:
+      # База данных SQLite и всё состояние приложения.
+      - ./data:/data
+    environment:
+      DATABASE_PATH: /data/serialhub.db
+      SCHEDULER_ENABLED: "true"
+      # По умолчанию qBittorrent на том же хосте. Если qBittorrent в Docker —
+      # укажите имя его сервиса/контейнера, например http://qbittorrent:8080.
+      QBITTORRENT_URL: "${QBITTORRENT_URL:-http://host.docker.internal:8080}"
+      QBITTORRENT_USERNAME: "${QBITTORRENT_USERNAME:-admin}"
+      QBITTORRENT_PASSWORD: "${QBITTORRENT_PASSWORD:-}"
+      # Необязательные стартовые значения; дальше всё можно менять в веб-интерфейсе.
+      TMDB_API_KEY: "${TMDB_API_KEY:-}"
+      RUTOR_BASE_URL: "${RUTOR_BASE_URL:-https://rutor.info}"
+      PROWLARR_URL: "${PROWLARR_URL:-}"
+      PROWLARR_API_KEY: "${PROWLARR_API_KEY:-}"
+    extra_hosts:
+      # Чтобы host.docker.internal работал и на Linux.
+      - "host.docker.internal:host-gateway"

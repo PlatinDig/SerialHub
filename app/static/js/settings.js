@@ -11,13 +11,14 @@ export function registerSettings(register) {
   });
 }
 
-const SECRET_FIELDS = ["qbittorrent_password", "qbittorrent_api_key", "tmdb_api_key", "kinopoisk_api_key", "prowlarr_api_key"];
+const SECRET_FIELDS = ["qbittorrent_password", "qbittorrent_api_key", "tmdb_api_key", "kinopoisk_api_key", "prowlarr_api_key", "jellyfin_api_key"];
 const SECRET_PLACEHOLDERS = {
   qbittorrent_password: "Пароль WebUI qBittorrent",
   qbittorrent_api_key: "API-ключ из qBittorrent 5.2+",
   tmdb_api_key: "API-ключ v3 или Read Access Token v4",
   kinopoisk_api_key: "Токен из dashboard.poiskkino.dev",
   prowlarr_api_key: "API-ключ Prowlarr",
+  jellyfin_api_key: "API-ключ из Jellyfin (Dashboard → API Keys)",
 };
 const TEST_SERVICES = [
   { key: "qbittorrent", label: "Проверить qBittorrent" },
@@ -25,6 +26,7 @@ const TEST_SERVICES = [
   { key: "kinopoisk", label: "Проверить Кинопоиск" },
   { key: "rutor", label: "Проверить Rutor" },
   { key: "prowlarr", label: "Проверить Prowlarr" },
+  { key: "jellyfin", label: "Проверить Jellyfin" },
 ];
 
 function textField({ name, label, value = "", placeholder = "", hint = "", type = "text", span = false, secretSet = false, secret = false, clearable = false, autocomplete = "off", attrs = "" }) {
@@ -93,6 +95,7 @@ function asideHtml(status) {
   const kinopoisk = status?.kinopoisk || {};
   const meta = status?.metadata || {};
   const prowlarr = status?.prowlarr || {};
+  const jellyfin = status?.jellyfin || {};
   const monitor = status?.monitor || {};
   const tmdbActive = meta.provider === "tmdb" && tmdb.configured;
   const kinopoiskActive = meta.provider === "kinopoisk" && kinopoisk.configured;
@@ -113,6 +116,7 @@ function asideHtml(status) {
         <div class="aside-status-row"><span>Кинопоиск</span><strong>${badge(Boolean(kinopoisk.configured), kinopoiskActive ? "основной" : "ключ задан", "нет ключа")}</strong></div>
         <div class="aside-status-row"><span>Rutor</span><strong>${badge(true, "встроен", "")}</strong></div>
         <div class="aside-status-row"><span>Prowlarr</span><strong>${prowlarr.configured ? badge(true, "подключён", "") : `<span class="badge">не настроен</span>`}</strong></div>
+        <div class="aside-status-row"><span>Jellyfin</span><strong>${jellyfin.configured ? badge(true, "подключён", "") : `<span class="badge">не настроен</span>`}</strong></div>
         <div class="aside-status-row"><span>Автопроверки</span><strong>${badge(Boolean(monitor.enabled), `каждые ${Number(monitor.interval_minutes || 30)} мин`, "выключены")}</strong></div>
       </div>
       ${qbit.error ? `<div class="sub-error" style="margin-top:12px">${icon("alert-circle")}<span>${esc(qbit.error)}</span></div>` : ""}
@@ -127,7 +131,7 @@ function asideHtml(status) {
       <div class="panel-head"><h2 class="panel-title">Как это работает</h2></div>
       <div class="aside-list">
         <div class="aside-tip"><strong>qBittorrent.</strong> Включите WebUI: «Настройки → Веб-интерфейс». В qBittorrent 5.2+ можно вместо логина и пароля указать API-ключ (WebUI → API-ключи). Если СериалХаб запущен в Docker, адрес локального qBittorrent — <code>http://host.docker.internal:8080</code>, а не <code>localhost</code>.</div>
-        <div class="aside-tip"><strong>Jellyfin.</strong> В медиатеку «Сериалы» добавляйте ту же папку, что указана в «Папке сохранения» (или папку загрузок qBittorrent по умолчанию). Каждая раздача ложится туда отдельной папкой с названием сериала — не выбирайте промежуточную папку вроде «Сериалы» внутри библиотеки, иначе Jellyfin покажет её как сериал.</div>
+        <div class="aside-tip"><strong>Jellyfin.</strong> В медиатеку «Сериалы» добавляйте ту же папку, что указана в «Папке сохранения» (или папку загрузок qBittorrent по умолчанию). Каждая раздача ложится туда отдельной папкой с названием сериала — не выбирайте промежуточную папку вроде «Сериалы» внутри библиотеки, иначе Jellyfin покажет её как сериал. Если указать адрес и API-ключ Jellyfin, СериалХаб после завершения загрузки сам обновит библиотеку и проставит сериалу название, постер, год, описание и жанры.</div>
         <div class="aside-tip"><strong>TMDB.</strong> Бесплатный ключ выдаётся в личном кабинете <a class="link" href="https://www.themoviedb.org/settings/api" target="_blank" rel="noopener noreferrer">themoviedb.org → API</a>. Подойдёт ключ v3 или токен v4.</div>
         <div class="aside-tip"><strong>Кинопоиск.</strong> Альтернативный источник метаданных. Токен выдаётся в <a class="link" href="https://dashboard.poiskkino.dev" target="_blank" rel="noopener noreferrer">dashboard.poiskkino.dev</a>; запросы идут через API <code>api.poiskkino.dev</code>.</div>
         <div class="aside-tip"><strong>Prowlarr.</strong> Необязателен: если он у вас есть, СериалХаб будет искать раздачи и через него, объединяя результаты с Rutor.</div>
@@ -153,13 +157,14 @@ async function renderSettings(root) {
   const tmdbSet = Boolean(values.tmdb_api_key_set);
   const kinopoiskSet = Boolean(values.kinopoisk_api_key_set);
   const prowlarrSet = Boolean(values.prowlarr_api_key_set);
+  const jellyfinSet = Boolean(values.jellyfin_api_key_set);
 
   root.innerHTML = `
     <div class="page-head">
       <div>
         <div class="eyebrow">Система</div>
         <h1>Настройки</h1>
-        <p>Подключение qBittorrent, источники метаданных (TMDB и Кинопоиск), источники раздач и расписание мониторинга. Пароли и ключи хранятся локально и не показываются после сохранения.</p>
+        <p>Подключение qBittorrent и Jellyfin, источники метаданных (TMDB и Кинопоиск), источники раздач и расписание мониторинга. Пароли и ключи хранятся локально и не показываются после сохранения.</p>
       </div>
     </div>
 
@@ -228,6 +233,21 @@ async function renderSettings(root) {
             ${textField({ name: "kinopoisk_base_url", label: "Адрес API", value: values.kinopoisk_base_url || "https://api.poiskkino.dev", placeholder: "https://api.poiskkino.dev", span: true, hint: "Обычно менять не нужно. Можно указать зеркало <code>https://eu-api.poiskkino.dev</code>." })}
           </div>
           <div style="margin-top:18px">${testRow("kinopoisk", "Проверить Кинопоиск")}</div>
+        </section>
+
+        <section class="panel" style="margin-top:18px">
+          <div class="settings-section-head">
+            <div class="settings-section-icon" style="background:var(--green-soft);color:var(--green)">${icon("tv")}</div>
+            <div>
+              <h2>Jellyfin</h2>
+              <p>Автоматически проставляет скачанным сериалам правильные название, постер, год, описание и жанры в библиотеке Jellyfin.</p>
+            </div>
+          </div>
+          <div class="form-grid">
+            ${textField({ name: "jellyfin_url", label: "Адрес Jellyfin", value: values.jellyfin_url, placeholder: "http://localhost:8096", span: true, hint: "Полный URL с <code>http://</code> или <code>https://</code>. В Docker для Jellyfin на том же хосте используйте <code>http://host.docker.internal:8096</code>." })}
+            ${textField({ name: "jellyfin_api_key", label: "API-ключ", secret: true, clearable: true, secretSet: jellyfinSet, placeholder: SECRET_PLACEHOLDERS.jellyfin_api_key, span: true, hint: "Создайте в Jellyfin: <strong>Dashboard → API Keys → +</strong>, затем скопируйте ключ сюда. Когда загрузка завершится, СериалХаб обновит библиотеку Jellyfin и применит метаданные; для уже скачанных сериалов нажмите кнопку «Jellyfin» в карточке подписки." })}
+          </div>
+          <div style="margin-top:18px">${testRow("jellyfin", "Проверить Jellyfin")}</div>
         </section>
 
         <section class="panel" style="margin-top:18px">
@@ -429,7 +449,7 @@ async function renderSettings(root) {
       if (typeof value === "string" && value === "" && ["qbittorrent_url", "rutor_base_url"].includes(name)) {
         return { field: name, message: name === "qbittorrent_url" ? "Укажите адрес WebUI qBittorrent" : "Укажите адрес Rutor" };
       }
-      if (typeof value === "string" && value !== "" && ["qbittorrent_url", "rutor_base_url", "prowlarr_url", "kinopoisk_base_url"].includes(name)) {
+      if (typeof value === "string" && value !== "" && ["qbittorrent_url", "rutor_base_url", "prowlarr_url", "kinopoisk_base_url", "jellyfin_url"].includes(name)) {
         if (!/^https?:\/\/[^\s/]+/i.test(value)) {
           return { field: name, message: "Адрес должен начинаться с http:// или https:// и содержать домен" };
         }
@@ -497,6 +517,7 @@ async function renderSettings(root) {
       if (name.startsWith("tmdb_api_key_")) continue;
       if (name.startsWith("kinopoisk_api_key_")) continue;
       if (name.startsWith("prowlarr_api_key_")) continue;
+      if (name.startsWith("jellyfin_api_key_")) continue;
       body[name] = value;
     }
     for (const name of SECRET_FIELDS) {
@@ -522,7 +543,7 @@ async function renderSettings(root) {
           if (toggle) toggle.innerHTML = icon("eye");
         }
       }
-      for (const name of ["qbittorrent_url", "rutor_base_url", "prowlarr_url", "kinopoisk_base_url", "metadata_provider", "monitor_interval_minutes", "min_seeders_default"]) {
+      for (const name of ["qbittorrent_url", "rutor_base_url", "prowlarr_url", "kinopoisk_base_url", "jellyfin_url", "metadata_provider", "monitor_interval_minutes", "min_seeders_default"]) {
         const el = inputOf(name);
         if (el) el.value = values[name] ?? "";
       }
@@ -568,6 +589,10 @@ async function renderSettings(root) {
       overrides.prowlarr_url = data.prowlarr_url;
       const key = inputOf("prowlarr_api_key")?.value.trim();
       if (key) overrides.prowlarr_api_key = key;
+    } else if (service === "jellyfin") {
+      overrides.jellyfin_url = data.jellyfin_url;
+      const key = inputOf("jellyfin_api_key")?.value.trim();
+      if (key) overrides.jellyfin_api_key = key;
     }
     return overrides;
   };

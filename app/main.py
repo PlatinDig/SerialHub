@@ -39,6 +39,7 @@ from .release_parser import (
     release_matches,
 )
 from .kinopoisk import KinopoiskClient, KinopoiskError
+from .jellyfin import JellyfinClient, JellyfinError
 from .scheduler import scheduler_loop
 from .schemas import LoginIn, ReleasePayload, SettingsIn, SubscribeIn, SubscriptionPatch, TestConnectionIn
 from .security import (
@@ -197,6 +198,7 @@ def serialize_subscription(
         "next_check_at": next_check,
         "last_status": sub.get("last_status"),
         "last_error": sub.get("last_error"),
+        "jellyfin": metadata.get("jellyfin"),
         "created_at": sub.get("created_at"),
         "downloads": own,
     }
@@ -213,6 +215,9 @@ def series_metadata(details: dict[str, Any]) -> dict[str, Any]:
             "genres": details.get("genres") or [],
             "overview": details.get("overview") or "",
             "networks": details.get("networks") or [],
+            "first_air_date": details.get("first_air_date"),
+            "backdrop_path": details.get("backdrop_path"),
+            "vote_average": details.get("vote_average"),
         }
     )
     return metadata
@@ -268,7 +273,8 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
     providers = ProviderManager(settings)
     tmdb = TMDBClient(settings)
     kinopoisk = KinopoiskClient(settings)
-    monitor = MonitorService(db, settings, providers, tmdb, kinopoisk)
+    jellyfin = JellyfinClient(settings)
+    monitor = MonitorService(db, settings, providers, tmdb, kinopoisk, jellyfin)
     auth = AuthManager(env.auth_password)
     limiter = RateLimiter()
 
@@ -301,6 +307,7 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
     application.state.providers = providers
     application.state.tmdb = tmdb
     application.state.kinopoisk = kinopoisk
+    application.state.jellyfin = jellyfin
     application.state.monitor = monitor
     application.state.auth = auth
     application.state.limiter = limiter
@@ -444,6 +451,7 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
             "prowlarr": {
                 "configured": bool(eff.get("prowlarr_url") and eff.get("prowlarr_api_key")),
             },
+            "jellyfin": {"configured": jellyfin.is_configured()},
             "monitor": {
                 "enabled": bool(eff.get("monitor_enabled")),
                 "interval_minutes": int(eff.get("monitor_interval_minutes") or 30),
@@ -484,8 +492,9 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
         "kinopoisk": {"kinopoisk_api_key", "kinopoisk_base_url"},
         "rutor": {"rutor_base_url"},
         "prowlarr": {"prowlarr_url", "prowlarr_api_key"},
+        "jellyfin": {"jellyfin_url", "jellyfin_api_key"},
     }
-    TEST_OVERRIDE_URLS = {"qbittorrent_url", "kinopoisk_base_url", "rutor_base_url", "prowlarr_url"}
+    TEST_OVERRIDE_URLS = {"qbittorrent_url", "kinopoisk_base_url", "rutor_base_url", "prowlarr_url", "jellyfin_url"}
 
     def _clean_test_overrides(service: str, raw: dict[str, Any]) -> dict[str, Any]:
         allowed = TEST_OVERRIDE_FIELDS.get(service, set())
@@ -572,6 +581,29 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
                 return {"ok": False, "message": str(exc)}
             except Exception as exc:
                 return {"ok": False, "message": f"Не удалось проверить Rutor: {exc}"}
+
+        if body.service == "jellyfin":
+            url_override = str(overrides.get("jellyfin_url") or "").strip() or None
+            key_override = str(overrides.get("jellyfin_api_key") or "").strip() or None
+            client = JellyfinClient(
+                settings,
+                url_override=url_override,
+                api_key_override=key_override,
+                timeout=8.0,
+            )
+            if not client.is_configured():
+                await client.aclose()
+                return {"ok": False, "message": "Укажите адрес Jellyfin и API-ключ"}
+            try:
+                info = await client.test_connection()
+                message = info.get("message") or "Jellyfin доступен"
+                return {**info, "ok": True, "message": message}
+            except JellyfinError as exc:
+                return {"ok": False, "message": exc.message}
+            except Exception as exc:
+                return {"ok": False, "message": f"Не удалось проверить Jellyfin: {exc}"}
+            finally:
+                await client.aclose()
 
         if body.service == "prowlarr":
             cfg = settings.effective()
@@ -888,6 +920,24 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
                 None,
             )
         return {"ok": True}
+
+    @api.post("/subscriptions/{sub_id}/jellyfin")
+    async def sync_subscription_jellyfin(sub_id: int, request: Request) -> dict[str, Any]:
+        _rate_limit(request, "subscriptions-jellyfin", 20, 60.0)
+        if not jellyfin.is_configured():
+            raise HTTPException(
+                status_code=400,
+                detail="Jellyfin не настроен: укажите адрес и API-ключ в настройках.",
+            )
+        try:
+            result = await monitor.sync_jellyfin_now(sub_id)
+        except SubscriptionNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        sub = db.get_subscription(sub_id)
+        return {
+            "jellyfin": result,
+            "subscription": _serialize_sub(sub) if sub else None,
+        }
 
     @api.post("/subscriptions/{sub_id}/check")
     async def check_subscription(sub_id: int, request: Request) -> dict[str, Any]:

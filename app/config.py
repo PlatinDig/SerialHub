@@ -6,10 +6,10 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "СериалХаб"
-APP_VERSION = "1.2.2"
+APP_VERSION = "1.3.0"
 
 QUALITY_VALUES = ("any", "2160p", "1080p", "720p", "sd")
-SECRET_FIELDS = ("qbittorrent_password", "qbittorrent_api_key", "tmdb_api_key", "kinopoisk_api_key", "prowlarr_api_key")
+SECRET_FIELDS = ("qbittorrent_password", "qbittorrent_api_key", "tmdb_api_key", "kinopoisk_api_key", "prowlarr_api_key", "jellyfin_api_key")
 BOOL_FIELDS = ("monitor_enabled", "qbittorrent_verify_ssl")
 METADATA_PROVIDERS = ("tmdb", "kinopoisk")
 INT_FIELDS = {"monitor_interval_minutes": (5, 1440), "min_seeders_default": (0, 1000)}
@@ -30,6 +30,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "rutor_base_url": "https://rutor.info",
     "prowlarr_url": "",
     "prowlarr_api_key": "",
+    "jellyfin_url": "",
+    "jellyfin_api_key": "",
     "monitor_enabled": True,
     "monitor_interval_minutes": 30,
     "min_seeders_default": 1,
@@ -73,6 +75,8 @@ class EnvConfig:
             "METADATA_PROVIDER": ("metadata_provider", str),
             "PROWLARR_URL": ("prowlarr_url", str),
             "PROWLARR_API_KEY": ("prowlarr_api_key", str),
+            "JELLYFIN_URL": ("jellyfin_url", str),
+            "JELLYFIN_API_KEY": ("jellyfin_api_key", str),
         }
         for env_key, (setting_key, caster) in mapping.items():
             value = env.get(env_key)

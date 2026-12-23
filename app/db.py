@@ -33,8 +33,25 @@ def _json_load(value: Any, fallback: Any) -> Any:
 class Database:
     def __init__(self, path: str):
         self.path = path
-        Path(path).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
-        self._init_schema()
+        try:
+            Path(path).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise RuntimeError(
+                f"Не удалось создать каталог для базы данных {path}: {exc}. "
+                "В Docker смонтируйте каталог данных: -v ./data:/data."
+            ) from exc
+        try:
+            self._init_schema()
+        except sqlite3.OperationalError as exc:
+            message = str(exc).lower()
+            if "unable to open database file" in message or "readonly" in message:
+                raise RuntimeError(
+                    f"Не удалось открыть базу данных {path} для записи. Проверьте права на каталог "
+                    "и файл базы: контейнер работает от uid 1000 (serialhub), а после обновления "
+                    "со старых версий каталог ./data может принадлежать root. "
+                    "Исправьте на хосте: sudo chown -R 1000:1000 ./data"
+                ) from exc
+            raise
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:

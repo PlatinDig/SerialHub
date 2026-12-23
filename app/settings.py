@@ -7,7 +7,7 @@ from .config import BOOL_FIELDS, DEFAULT_SETTINGS, INT_FIELDS, METADATA_PROVIDER
 from .db import Database
 from .security import validate_http_url
 
-URL_FIELDS = ("qbittorrent_url", "rutor_base_url", "prowlarr_url", "kinopoisk_base_url")
+URL_FIELDS = ("qbittorrent_url", "rutor_base_url", "prowlarr_url", "kinopoisk_base_url", "jellyfin_url")
 
 
 class SettingsError(ValueError):
@@ -63,6 +63,7 @@ class SettingsService:
         public["tmdb_api_key_set"] = bool(eff.get("tmdb_api_key"))
         public["kinopoisk_api_key_set"] = bool(eff.get("kinopoisk_api_key"))
         public["prowlarr_api_key_set"] = bool(eff.get("prowlarr_api_key"))
+        public["jellyfin_api_key_set"] = bool(eff.get("jellyfin_api_key"))
         return public
 
     def update(self, patch: dict[str, Any], clear_fields: list[str] | None = None) -> dict[str, Any]:
@@ -103,7 +104,7 @@ class SettingsService:
                 continue
             text = str(value).strip()
             if key in URL_FIELDS:
-                allow_empty = key in {"prowlarr_url", "kinopoisk_base_url"}
+                allow_empty = key in {"prowlarr_url", "kinopoisk_base_url", "jellyfin_url"}
                 text = _validate_url(key, text, allow_empty=allow_empty)
             elif len(text) > 2048:
                 raise SettingsError(f"Слишком длинное значение поля «{key}»")

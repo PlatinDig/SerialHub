@@ -276,6 +276,7 @@
 .journal-icon.kind-error { background: var(--red-soft); color: #ff8a94; }
 .journal-icon.kind-info { background: var(--green-soft); color: var(--green); }
 .journal-icon.kind-delete { background: rgba(135, 144, 166, 0.14); color: #a9b1c5; }
+.journal-icon.kind-jellyfin { background: var(--purple-soft); color: var(--purple); }
 .journal-body { min-width: 0; flex: 1; }
 .journal-text { font-size: 13.5px; line-height: 1.45; color: var(--text-2); word-break: break-word; }
 .journal-item.kind-error .journal-text { color: #ffb3ba; }

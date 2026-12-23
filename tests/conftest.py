@@ -18,6 +18,7 @@ if str(ROOT) not in sys.path:
 from app.config import DEFAULT_SETTINGS, EnvConfig
 from app.kinopoisk import KinopoiskClient, KinopoiskError
 from app.main import create_app
+from app.jellyfin import JellyfinClient, JellyfinError
 from app.providers import (
     ProviderManager,
     ProwlarrProvider,
@@ -503,6 +504,52 @@ class FakeKinopoisk:
         recompute_series_dates(data)
 
 
+
+
+# ---------------------------------------------------------------------------
+# Fake Jellyfin
+# ---------------------------------------------------------------------------
+
+
+class FakeJellyfin:
+    def __init__(self) -> None:
+        self.items: list[dict[str, Any]] = []
+        self.version = "10.10.5"
+        self.server_name = "Test Jellyfin"
+        self.down = False
+        self.test_calls = 0
+        self.test_configs: list[tuple[str, str]] = []
+        self.refresh_calls = 0
+        self.list_calls = 0
+        self.update_calls: list[tuple[str, dict[str, Any]]] = []
+        self.image_calls: list[tuple[str, str, bytes, str, int | None]] = []
+        self.image_downloads: list[str] = []
+        self.image_payload = (b"\xff\xd8\xff\xd9fake-jpeg", "image/jpeg")
+        self.image_error: str | None = None
+
+    def _check_down(self) -> None:
+        if self.down:
+            raise JellyfinError("Не удалось подключиться к Jellyfin (ConnectError). Проверьте адрес и доступность сервера.")
+
+    def add_series(self, item_id: str, name: str, path: str, **extra: Any) -> dict[str, Any]:
+        item = {
+            "Id": item_id,
+            "Name": name,
+            "Path": path,
+            "Type": "Series",
+            "ProviderIds": {},
+            **extra,
+        }
+        self.items.append(item)
+        return item
+
+    def find(self, item_id: str) -> dict[str, Any] | None:
+        for item in self.items:
+            if str(item.get("Id")) == str(item_id):
+                return item
+        return None
+
+
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
@@ -546,6 +593,11 @@ def fake_kinopoisk() -> FakeKinopoisk:
 
 
 @pytest.fixture
+def fake_jellyfin() -> FakeJellyfin:
+    return FakeJellyfin()
+
+
+@pytest.fixture
 def app(
     env: EnvConfig,
     monkeypatch: pytest.MonkeyPatch,
@@ -553,6 +605,7 @@ def app(
     fake_providers: FakeProviders,
     fake_tmdb: FakeTMDB,
     fake_kinopoisk: FakeKinopoisk,
+    fake_jellyfin: FakeJellyfin,
 ):
     application = create_app(env, start_scheduler=False)
 
@@ -584,6 +637,44 @@ def app(
     async def fake_kp_test(self):
         return fake_kinopoisk.test_sync()
 
+    async def fake_jf_test(self):
+        fake_jellyfin.test_calls += 1
+        fake_jellyfin.test_configs.append((self._url(), self._api_key()))
+        fake_jellyfin._check_down()
+        return {
+            "ok": True,
+            "version": fake_jellyfin.version,
+            "server_name": fake_jellyfin.server_name,
+            "message": f"Jellyfin {fake_jellyfin.version} ({fake_jellyfin.server_name}) на связи",
+        }
+
+    async def fake_jf_refresh(self):
+        fake_jellyfin._check_down()
+        fake_jellyfin.refresh_calls += 1
+
+    async def fake_jf_list(self):
+        fake_jellyfin._check_down()
+        fake_jellyfin.list_calls += 1
+        return copy.deepcopy(fake_jellyfin.items)
+
+    async def fake_jf_update(self, item_id: str, fields: dict[str, Any]):
+        fake_jellyfin._check_down()
+        fake_jellyfin.update_calls.append((str(item_id), copy.deepcopy(fields)))
+        item = fake_jellyfin.find(item_id)
+        if item is not None:
+            item.update(copy.deepcopy(fields))
+
+    async def fake_jf_upload(self, item_id: str, image_type: str, data: bytes, content_type: str, *, index=None):
+        fake_jellyfin._check_down()
+        fake_jellyfin.image_calls.append((str(item_id), image_type, data, content_type, index))
+
+    async def fake_jf_download(self, url: str, *, max_bytes: int = 12 * 1024 * 1024):
+        fake_jellyfin._check_down()
+        fake_jellyfin.image_downloads.append(url)
+        if fake_jellyfin.image_error:
+            raise JellyfinError(fake_jellyfin.image_error)
+        return fake_jellyfin.image_payload
+
     async def fake_rutor_search(self, query: str, client=None):
         return fake_providers.sync_search(query)
 
@@ -602,11 +693,18 @@ def app(
     monkeypatch.setattr(KinopoiskClient, "test_connection", fake_kp_test)
     monkeypatch.setattr(RutorProvider, "search", fake_rutor_search)
     monkeypatch.setattr(ProwlarrProvider, "search", fake_prowlarr_search)
+    monkeypatch.setattr(JellyfinClient, "test_connection", fake_jf_test)
+    monkeypatch.setattr(JellyfinClient, "refresh_library", fake_jf_refresh)
+    monkeypatch.setattr(JellyfinClient, "list_series", fake_jf_list)
+    monkeypatch.setattr(JellyfinClient, "update_item_metadata", fake_jf_update)
+    monkeypatch.setattr(JellyfinClient, "upload_image", fake_jf_upload)
+    monkeypatch.setattr(JellyfinClient, "download_image", fake_jf_download)
 
     application.state.fake_qbit = fake_qbit
     application.state.fake_providers = fake_providers
     application.state.fake_tmdb = fake_tmdb
     application.state.fake_kinopoisk = fake_kinopoisk
+    application.state.fake_jellyfin = fake_jellyfin
     return application
 
 

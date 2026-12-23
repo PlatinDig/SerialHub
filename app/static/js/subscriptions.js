@@ -115,6 +115,11 @@ function subCardHtml(sub) {
   const progressLabel = aired > 0
     ? `Покрыто <strong>${covered}</strong> из <strong>${aired}</strong> ${pluralRu(aired, "вышедшей серии", "вышедших серий", "вышедших серий")}`
     : `Скачано серий: <strong>${covered}</strong>${metaId ? " · данные о сериях появятся после проверки источника метаданных" : ""}`;
+  const jf = sub.jellyfin || null;
+  const jfConfigured = Boolean(state.status?.jellyfin?.configured);
+  const jfChip = jf
+    ? `<span class="sub-chip" title="${esc(jf.ok ? `Метаданные применены ${formatDateTime(jf.applied_at)}${jf.warnings?.length ? ` · ${jf.warnings.join("; ")}` : ""}` : (jf.error || "Ошибка Jellyfin"))}">${icon(jf.ok ? "check" : "alert-triangle")} Jellyfin${jf.ok ? " · применено" : " · ошибка"}</span>`
+    : "";
 
   return `
     <div class="sub-card ${isError ? "is-error" : ""}">
@@ -133,6 +138,7 @@ function subCardHtml(sub) {
             <button class="btn btn-sm btn-soft" type="button" data-action="check" data-id="${esc(sub.id)}" title="Проверить новые серии сейчас">${icon("refresh")} Проверить</button>
             <button class="btn btn-sm" type="button" data-action="edit" data-id="${esc(sub.id)}" title="Изменить сезоны, качество и сидеров">${icon("sliders")} Настроить</button>
             <button class="btn btn-sm" type="button" data-action="toggle" data-id="${esc(sub.id)}" title="${sub.monitored ? "Приостановить автопроверки" : "Возобновить автопроверки"}">${icon(sub.monitored ? "pause" : "play")} ${sub.monitored ? "Пауза" : "Включить"}</button>
+            ${jfConfigured ? `<button class="btn btn-sm" type="button" data-action="jellyfin" data-id="${esc(sub.id)}" title="Проставить название, постер, год и описание в Jellyfin">${icon("tv")} Jellyfin</button>` : ""}
             <button class="icon-btn" type="button" data-action="delete" data-id="${esc(sub.id)}" title="Удалить подписку" aria-label="Удалить подписку">${icon("trash")}</button>
           </div>
         </div>
@@ -141,6 +147,7 @@ function subCardHtml(sub) {
           ${qualityBadge(sub.quality, sub.quality_label)}
           <span class="sub-chip">${icon("users")} сидов от ${Number(sub.min_seeders || 0)}</span>
           ${chips.join("")}
+          ${jfChip}
         </div>
 
         <div class="sub-progress-row">
@@ -320,6 +327,27 @@ async function renderSubscriptions(root) {
 
     if (action === "edit") {
       openSubscribeModal({ existing: sub });
+      return;
+    }
+
+    if (action === "jellyfin") {
+      setLoading(control, true, "Применяем…");
+      try {
+        const res = await api(`/subscriptions/${id}/jellyfin`, { method: "POST" });
+        const jf = res.jellyfin || {};
+        if (jf.ok) {
+          const extras = [jf.poster ? "постер" : null, jf.found > 1 ? `карточек: ${jf.found}` : null].filter(Boolean).join(", ");
+          toast(`«${sub.title}»: метаданные применены в Jellyfin${extras ? ` (${extras})` : ""}`, "success", 5500);
+        } else {
+          toast(jf.error || "Не удалось применить метаданные в Jellyfin", "error", 7000);
+        }
+        await Promise.all([refreshSubscriptions(), refreshStatus()]);
+        emit("refresh");
+      } catch (err) {
+        toast(err.message || "Не удалось применить метаданные в Jellyfin", "error", 7000);
+      } finally {
+        setLoading(control, false);
+      }
       return;
     }
 

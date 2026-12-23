@@ -17,6 +17,7 @@ let journalFilter = "all";
 const FILTERS = [
   ["all", "Все"],
   ["grab", "Загрузки"],
+  ["jellyfin", "Jellyfin"],
   ["subscribe", "Подписки"],
   ["delete", "Удаления"],
   ["error", "Ошибки"],

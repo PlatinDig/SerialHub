@@ -1,14 +1,24 @@
 services:
   serialhub:
-    image: platondig/serialhub:1.2.2
+    image: platondig/serialhub:1.3.0
     build: .
     container_name: serialhub
     restart: unless-stopped
+    # Entrypoint стартует от root только чтобы исправить владельца /data после
+    # обновления со старых версий (где образ работал от root), и сразу сбрасывает
+    # права до пользователя PUID:PGID (по умолчанию 1000:1000). Ему нужны только
+    # capabilities для chown и смены пользователя; приложение работает без них.
+    user: "0:0"
     # Контейнер не должен получать новые привилегии или использовать capabilities.
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - SETGID
+      - SETUID
     # Корневая файловая система только для чтения; запись идёт только в /data и /tmp.
     read_only: true
     tmpfs:
@@ -22,6 +32,10 @@ services:
     environment:
       DATABASE_PATH: /data/serialhub.db
       SCHEDULER_ENABLED: "true"
+      # Владелец каталога ./data внутри контейнера. Поменяйте, если на хосте
+      # каталог принадлежит другому пользователю (например, 1026 на Synology).
+      PUID: "${PUID:-1000}"
+      PGID: "${PGID:-1000}"
       # --- Доступ ---
       # Пароль для входа в веб-интерфейс. Пусто — без пароля (см. README).
       SERIALHUB_PASSWORD: "${SERIALHUB_PASSWORD:-}"
@@ -45,6 +59,10 @@ services:
       RUTOR_BASE_URL: "${RUTOR_BASE_URL:-https://rutor.info}"
       PROWLARR_URL: "${PROWLARR_URL:-}"
       PROWLARR_API_KEY: "${PROWLARR_API_KEY:-}"
+      # Jellyfin: автоматически проставляет название, постер, год и описание.
+      # Для Jellyfin на том же хосте: http://host.docker.internal:8096.
+      JELLYFIN_URL: "${JELLYFIN_URL:-}"
+      JELLYFIN_API_KEY: "${JELLYFIN_API_KEY:-}"
     extra_hosts:
       # Чтобы host.docker.internal работал и на Linux.
       - "host.docker.internal:host-gateway"

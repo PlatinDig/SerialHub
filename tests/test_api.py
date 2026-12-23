@@ -27,7 +27,7 @@ def manual_payload(release, **extra):
 def test_health_status_and_static(client):
     r = client.get("/api/health")
     assert r.status_code == 200
-    assert r.json() == {"status": "ok", "app": "СериалХаб", "version": "1.2.2"}
+    assert r.json() == {"status": "ok", "app": "СериалХаб", "version": "1.3.0"}
     assert r.headers["x-content-type-options"] == "nosniff"
     assert r.headers["cache-control"] == "no-store"
 

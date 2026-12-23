@@ -375,6 +375,7 @@ export function eventMeta(kind) {
     case "subscribe": return { icon: "bookmark", label: "Подписка" };
     case "error": return { icon: "alert-triangle", label: "Ошибка" };
     case "delete": return { icon: "trash", label: "Удаление" };
+    case "jellyfin": return { icon: "tv", label: "Jellyfin" };
     default: return { icon: "info", label: "Событие" };
   }
 }

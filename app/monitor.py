@@ -22,6 +22,13 @@ from .release_parser import (
     resolve_release_ranges,
 )
 from .kinopoisk import KinopoiskClient, KinopoiskError
+from .jellyfin import (
+    JellyfinClient,
+    JellyfinError,
+    build_item_fields,
+    match_series_items,
+    resolve_image_url,
+)
 from .settings import SettingsService
 from .tmdb import TMDBClient, TMDBError
 
@@ -37,6 +44,21 @@ PROBE_WAIT_SECONDS = 0.3
 QBIT_STATUS_TTL = 20.0
 QBIT_TIMEOUT_SECONDS = 6.0
 SLOW_CALL_SECONDS = 0.8
+# Auto sync retries after a download completes: Jellyfin scans the library in
+# the background, so the new series item may appear a few seconds later.
+JELLYFIN_AUTO_ATTEMPTS = 8
+JELLYFIN_AUTO_DELAY = 4.0
+JELLYFIN_MANUAL_ATTEMPTS = 3
+JELLYFIN_MANUAL_DELAY = 1.0
+JELLYFIN_COMPLETED_STATES = {
+    "uploading",
+    "stalledUP",
+    "forcedUP",
+    "queuedUP",
+    "checkingUP",
+    "pausedUP",
+    "stoppedUP",
+}
 
 
 class MonitorError(Exception):
@@ -84,13 +106,17 @@ class MonitorService:
         providers: ProviderManager,
         tmdb: TMDBClient,
         kinopoisk: KinopoiskClient | None = None,
+        jellyfin: JellyfinClient | None = None,
     ):
         self.db = db
         self.settings = settings
         self.providers = providers
         self.tmdb = tmdb
         self.kinopoisk = kinopoisk
+        self.jellyfin = jellyfin
         self.lock = asyncio.Lock()
+        self._jellyfin_lock = asyncio.Lock()
+        self._jellyfin_tasks: set[asyncio.Task[Any]] = set()
         self._refresh_lock = asyncio.Lock()
         self._last_refresh = 0.0
         self._last_refresh_result: dict[str, Any] | None = None
@@ -114,11 +140,23 @@ class MonitorService:
                 task.cancel()
                 with suppress(asyncio.CancelledError):
                     await task
+        jellyfin_tasks = list(self._jellyfin_tasks)
+        self._jellyfin_tasks.clear()
+        for task in jellyfin_tasks:
+            if task is not None and not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
         client = self._qbit_client
         self._qbit_client = None
         self._qbit_client_key = None
         if client is not None:
             close = getattr(client, "aclose", None)
+            if callable(close):
+                with suppress(Exception):
+                    await close()
+        if self.jellyfin is not None:
+            close = getattr(self.jellyfin, "aclose", None)
             if callable(close):
                 with suppress(Exception):
                     await close()
@@ -207,6 +245,191 @@ class MonitorService:
         if cached["data"] is not None and cached["key"] == key:
             return dict(cached["data"])
         return {"configured": True, "ok": False, "version": None, "error": None}
+
+    # ------------------------------------------------------------------
+    # Jellyfin metadata sync
+    # ------------------------------------------------------------------
+
+    def _schedule_jellyfin_sync(self, sub_id: int) -> None:
+        task = asyncio.create_task(
+            self._run_jellyfin_sync(sub_id), name=f"serialhub-jellyfin-{sub_id}"
+        )
+        self._jellyfin_tasks.add(task)
+        task.add_done_callback(self._jellyfin_tasks.discard)
+
+    async def _run_jellyfin_sync(self, sub_id: int) -> None:
+        try:
+            await self.sync_jellyfin_subscription(
+                sub_id,
+                refresh_library=True,
+                attempts=JELLYFIN_AUTO_ATTEMPTS,
+                delay=JELLYFIN_AUTO_DELAY,
+                manual=False,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Jellyfin auto sync crashed for subscription %s", sub_id)
+
+    async def sync_jellyfin_now(self, sub_id: int) -> dict[str, Any]:
+        """Manual sync triggered by the UI: rescans the library and retries a few times."""
+        return await self.sync_jellyfin_subscription(
+            sub_id,
+            refresh_library=True,
+            attempts=JELLYFIN_MANUAL_ATTEMPTS,
+            delay=JELLYFIN_MANUAL_DELAY,
+            manual=True,
+        )
+
+    async def sync_jellyfin_subscription(
+        self,
+        sub_id: int,
+        *,
+        refresh_library: bool = False,
+        attempts: int = 1,
+        delay: float = 0.0,
+        manual: bool = True,
+    ) -> dict[str, Any]:
+        """Apply title, year, poster and other metadata to Jellyfin items."""
+        if self.jellyfin is None or not self.jellyfin.is_configured():
+            return {
+                "ok": False,
+                "error": "Jellyfin не настроен: укажите адрес и API-ключ в настройках.",
+            }
+        async with self._jellyfin_lock:
+            sub = self.db.get_subscription(sub_id)
+            if not sub:
+                raise SubscriptionNotFoundError("Подписка не найдена")
+            downloads = self.db.list_downloads(sub_id)
+            match_sub = {**sub, "downloads": downloads}
+
+            def remember(payload: dict[str, Any]) -> None:
+                meta = copy.deepcopy(sub.get("metadata") or {})
+                meta["jellyfin"] = payload
+                self.db.update_subscription(sub_id, {"metadata": meta})
+                sub["metadata"] = meta
+
+            try:
+                if refresh_library:
+                    await self.jellyfin.refresh_library()
+                matched: list[dict[str, Any]] = []
+                for attempt in range(max(1, int(attempts))):
+                    items = await self.jellyfin.list_series()
+                    matched = match_series_items(items, match_sub)
+                    if matched:
+                        break
+                    if attempt + 1 < int(attempts) and delay > 0:
+                        await asyncio.sleep(delay)
+                if not matched:
+                    error = (
+                        "Сериал пока не найден в библиотеке Jellyfin. Убедитесь, что папка загрузок "
+                        "добавлена в медиатеку «Сериалы», и запустите сканирование."
+                    )
+                    previous = (sub.get("metadata") or {}).get("jellyfin") or {}
+                    remember({"ok": False, "error": error, "found": 0, "checked_at": utcnow()})
+                    if manual or previous.get("error") != error:
+                        self.db.add_event(
+                            "error",
+                            f"Jellyfin: не удалось применить метаданные для «{sub['title']}» — {error}",
+                            sub_id,
+                        )
+                    return {"ok": False, "error": error, "found": 0}
+
+                fields = build_item_fields(sub)
+                warnings: list[str] = []
+                poster_bytes: bytes | None = None
+                poster_type = ""
+                poster_url = resolve_image_url(sub.get("poster_path"), size="w780")
+                if poster_url:
+                    try:
+                        poster_bytes, poster_type = await self.jellyfin.download_image(poster_url)
+                    except JellyfinError as exc:
+                        warnings.append(f"Постер не загружен: {exc.message}")
+                else:
+                    warnings.append("Постер не задан у сериала.")
+
+                backdrop_bytes: bytes | None = None
+                backdrop_type = ""
+                backdrop_url = resolve_image_url(
+                    (sub.get("metadata") or {}).get("backdrop_path"), size="w1280"
+                )
+                if backdrop_url:
+                    try:
+                        backdrop_bytes, backdrop_type = await self.jellyfin.download_image(backdrop_url)
+                    except JellyfinError as exc:
+                        warnings.append(f"Фон не загружен: {exc.message}")
+
+                applied_items: list[dict[str, Any]] = []
+                for item in matched:
+                    item_id = str(item.get("Id") or item.get("id"))
+                    await self.jellyfin.update_item_metadata(item_id, fields)
+                    if poster_bytes:
+                        await self.jellyfin.upload_image(
+                            item_id, "Primary", poster_bytes, poster_type
+                        )
+                    if backdrop_bytes:
+                        await self.jellyfin.upload_image(
+                            item_id, "Backdrop", backdrop_bytes, backdrop_type, index=0
+                        )
+                    applied_items.append(
+                        {"id": item_id, "name": item.get("Name") or item.get("name") or ""}
+                    )
+            except JellyfinError as exc:
+                error = str(exc)
+                previous = (sub.get("metadata") or {}).get("jellyfin") or {}
+                remember({"ok": False, "error": error, "found": 0, "checked_at": utcnow()})
+                if manual or previous.get("error") != error:
+                    self.db.add_event(
+                        "error",
+                        f"Jellyfin: не удалось применить метаданные для «{sub['title']}» — {error}",
+                        sub_id,
+                    )
+                return {"ok": False, "error": error, "found": 0}
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.exception("Jellyfin metadata sync failed for %s", sub_id)
+                error = f"Ошибка обращения к Jellyfin ({exc.__class__.__name__})"
+                previous = (sub.get("metadata") or {}).get("jellyfin") or {}
+                remember({"ok": False, "error": error, "found": 0, "checked_at": utcnow()})
+                if manual or previous.get("error") != error:
+                    self.db.add_event(
+                        "error",
+                        f"Jellyfin: не удалось применить метаданные для «{sub['title']}» — {error}",
+                        sub_id,
+                    )
+                return {"ok": False, "error": error, "found": 0}
+
+            applied_at = utcnow()
+            result_payload = {
+                "ok": True,
+                "found": len(applied_items),
+                "items": applied_items,
+                "title": fields.get("Name"),
+                "poster": bool(poster_bytes),
+                "backdrop": bool(backdrop_bytes),
+                "warnings": warnings,
+                "applied_at": applied_at,
+                "checked_at": applied_at,
+            }
+            remember(result_payload)
+            pieces = ["название", "год", "описание"]
+            if poster_bytes:
+                pieces.append("постер")
+            if backdrop_bytes:
+                pieces.append("фон")
+            self.db.add_event(
+                "jellyfin",
+                f"Jellyfin: метаданные применены для «{sub['title']}» — {', '.join(pieces)}"
+                f" (карточек: {len(applied_items)})",
+                sub_id,
+            )
+            logger.info(
+                "Applied Jellyfin metadata for subscription %s to %s item(s)",
+                sub_id,
+                len(applied_items),
+            )
+            return {"ok": True, **result_payload}
 
     # ------------------------------------------------------------------
     # Creation / subscription management
@@ -773,6 +996,7 @@ class MonitorService:
                     by_hash[h] = torrent
             now = utcnow()
             updated = 0
+            newly_completed: set[int] = set()
             for download in downloads:
                 torrent = None
                 h = (download.get("info_hash") or "").lower()
@@ -792,8 +1016,21 @@ class MonitorService:
                     found_hash = str(torrent.get("hash") or "").lower()
                     if found_hash and not download.get("info_hash"):
                         fields["info_hash"] = found_hash
+                    previous_state = str(download.get("qbit_state") or "")
+                    if (
+                        fields.get("qbit_state") in JELLYFIN_COMPLETED_STATES
+                        and previous_state not in JELLYFIN_COMPLETED_STATES
+                    ):
+                        newly_completed.add(int(download["subscription_id"]))
                     updated += 1
                 self.db.update_download(download["id"], fields)
+            if (
+                newly_completed
+                and self.jellyfin is not None
+                and self.jellyfin.is_configured()
+            ):
+                for sub_id in sorted(newly_completed):
+                    self._schedule_jellyfin_sync(sub_id)
             result = {"ok": True, "error": None, "updated": updated}
             self._remember_refresh(result, slow=(time.monotonic() - started) > SLOW_CALL_SECONDS)
             return result

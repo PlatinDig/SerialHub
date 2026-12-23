@@ -49,15 +49,69 @@ def test_docker_image_and_compose_hardening():
     dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
     compose = (root / "docker-compose.yml").read_text(encoding="utf-8")
 
+    entrypoint = (root / "docker-entrypoint.sh").read_text(encoding="utf-8")
+
     assert "AS builder" in dockerfile and "AS runtime" in dockerfile
     assert "apk upgrade --no-cache" in dockerfile
+    assert "apk add --no-cache su-exec" in dockerfile
     assert "pip uninstall" in dockerfile and "ensurepip" in dockerfile
     assert "USER serialhub" in dockerfile
+    assert "COPY --chown=root:root docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh" in dockerfile
+    assert 'ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]' in dockerfile
     assert "--forwarded-allow-ips" not in dockerfile
     assert "HEALTHCHECK" in dockerfile and 'CMD ["/opt/venv/bin/python"' in dockerfile
 
-    for required in ("read_only: true", "cap_drop:", "- ALL", "no-new-privileges:true", "tmpfs:", "pids_limit:"):
+    for required in (
+        "read_only: true",
+        "cap_drop:",
+        "- ALL",
+        "no-new-privileges:true",
+        "tmpfs:",
+        "pids_limit:",
+        'user: "0:0"',
+        "- CHOWN",
+        "- DAC_OVERRIDE",
+        "- SETGID",
+        "- SETUID",
+        "PUID:",
+        "PGID:",
+    ):
         assert required in compose, required
+
+    # The entrypoint fixes /data ownership and drops privileges; it must never
+    # leave the application running as root.
+    assert 'exec su-exec "$PUID:$PGID" "$@"' in entrypoint
+    assert "chown" in entrypoint
+    assert "sudo chown -R 1000:1000 ./data" in entrypoint
+    # Only the capabilities needed for chown + privilege drop are added.
+    cap_add_block = compose.split("cap_add:", 1)[1].split("read_only:", 1)[0]
+    caps = [line.strip().lstrip("- ") for line in cap_add_block.splitlines() if line.strip().startswith("- ")]
+    assert sorted(caps) == ["CHOWN", "DAC_OVERRIDE", "SETGID", "SETUID"]
+
+
+def test_docker_entrypoint_explains_permission_error(tmp_path):
+    import os
+    import subprocess
+
+    if os.geteuid() == 0:
+        pytest.skip("root ignores directory permissions")
+    root = Path(__file__).resolve().parents[1]
+    data = tmp_path / "ro-data"
+    data.mkdir(mode=0o555)
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "DATABASE_PATH": str(data / "serialhub.db")}
+    try:
+        proc = subprocess.run(
+            ["/bin/sh", str(root / "docker-entrypoint.sh"), "true"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    finally:
+        data.chmod(0o755)
+    assert proc.returncode == 1
+    assert "нет прав на запись" in proc.stderr
+    assert "sudo chown -R 1000:1000 ./data" in proc.stderr
 
 
 def test_frontend_has_no_inline_event_handlers():

@@ -64,6 +64,7 @@ class SettingsService:
                 continue
             public[key] = value
         public["qbittorrent_password_set"] = bool(eff.get("qbittorrent_password"))
+        public["qbittorrent_api_key_set"] = bool(eff.get("qbittorrent_api_key"))
         public["tmdb_api_key_set"] = bool(eff.get("tmdb_api_key"))
         public["kinopoisk_api_key_set"] = bool(eff.get("kinopoisk_api_key"))
         public["prowlarr_api_key_set"] = bool(eff.get("prowlarr_api_key"))

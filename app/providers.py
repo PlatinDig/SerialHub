@@ -58,6 +58,38 @@ def extract_info_hash(value: str | None) -> str | None:
     return match.group(1).lower() if match else None
 
 
+def magnet_with_title(url: str | None, title: str | None) -> str | None:
+    """Rewrite the magnet display name (`dn`) to the human-readable release title.
+
+    Trackers like Rutor put a constant `&dn=rutor.info` into every magnet link,
+    so qBittorrent shows all torrents as "rutor.info" until (and sometimes even
+    after) metadata is fetched. The info hash and trackers are kept intact.
+    """
+    if not url or not str(url).lower().startswith("magnet:"):
+        return url
+    clean_title = (title or "").strip()
+    if not clean_title:
+        return url
+    head, sep, query = url.partition("?")
+    if not sep:
+        return f"{head}?dn={quote(clean_title, safe='')}"
+    pairs: list[str] = []
+    inserted = False
+    for pair in query.split("&"):
+        key = pair.split("=", 1)[0]
+        if key.lower() == "dn":
+            continue
+        if not pair:
+            continue
+        pairs.append(pair)
+        if key.lower() == "xt" and not inserted:
+            pairs.append("dn=" + quote(clean_title, safe=""))
+            inserted = True
+    if not inserted:
+        pairs.insert(0, "dn=" + quote(clean_title, safe=""))
+    return f"{head}?{'&'.join(pairs)}"
+
+
 def parse_size_to_bytes(text: str | None) -> int | None:
     if not text:
         return None
@@ -199,6 +231,8 @@ def release_from_public(payload: dict[str, Any]) -> Release:
         download_url = None
     if not magnet and not download_url:
         raise ValueError("У раздачи нет magnet-ссылки или URL для скачивания")
+    if magnet:
+        magnet = magnet_with_title(str(magnet), title)
     raw_hash = str(payload.get("info_hash") or "").strip()
     if re.fullmatch(r"[A-Za-z0-9]{32,40}", raw_hash):
         # Clients echo back the bare hash from Release.to_public().
@@ -272,6 +306,7 @@ def parse_rutor_html(html: str, base_url: str) -> list[Release]:
         magnet = str(magnet_link.get("href")).strip() if magnet_link else None
         if magnet:
             magnet = magnet.replace("&amp;", "&")
+            magnet = magnet_with_title(magnet, title)
         download_link = row.select_one('a[href*="/download/"]')
         download_url = urljoin(base, str(download_link.get("href"))) if download_link and download_link.get("href") else None
 
@@ -381,6 +416,8 @@ def parse_prowlarr_results(items: Any) -> list[Release]:
             info_hash = extract_info_hash(magnet)
         if not magnet and info_hash:
             magnet = f"magnet:?xt=urn:btih:{info_hash}&dn={quote(title)}"
+        elif magnet:
+            magnet = magnet_with_title(magnet, title)
         download_url = None
         if raw_download.lower().startswith(("http://", "https://")):
             download_url = raw_download

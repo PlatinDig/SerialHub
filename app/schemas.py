@@ -55,6 +55,7 @@ class SettingsIn(BaseModel):
     qbittorrent_url: str | None = None
     qbittorrent_username: str | None = None
     qbittorrent_password: str | None = None
+    qbittorrent_api_key: str | None = None
     qbittorrent_save_path: str | None = None
     qbittorrent_category: str | None = None
     qbittorrent_tags: str | None = None

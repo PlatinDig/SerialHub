@@ -6,10 +6,10 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "СериалХаб"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 
 QUALITY_VALUES = ("any", "2160p", "1080p", "720p", "sd")
-SECRET_FIELDS = ("qbittorrent_password", "tmdb_api_key", "kinopoisk_api_key", "prowlarr_api_key")
+SECRET_FIELDS = ("qbittorrent_password", "qbittorrent_api_key", "tmdb_api_key", "kinopoisk_api_key", "prowlarr_api_key")
 BOOL_FIELDS = ("monitor_enabled", "qbittorrent_verify_ssl")
 METADATA_PROVIDERS = ("tmdb", "kinopoisk")
 INT_FIELDS = {"monitor_interval_minutes": (5, 1440), "min_seeders_default": (0, 1000)}
@@ -18,8 +18,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "qbittorrent_url": "http://localhost:8080",
     "qbittorrent_username": "admin",
     "qbittorrent_password": "",
+    "qbittorrent_api_key": "",
     "qbittorrent_save_path": "",
-    "qbittorrent_category": "Сериалы",
+    "qbittorrent_category": "",
     "qbittorrent_tags": "serialhub",
     "qbittorrent_verify_ssl": True,
     "tmdb_api_key": "",
@@ -58,6 +59,7 @@ class EnvConfig:
             "QBITTORRENT_URL": ("qbittorrent_url", str),
             "QBITTORRENT_USERNAME": ("qbittorrent_username", str),
             "QBITTORRENT_PASSWORD": ("qbittorrent_password", str),
+            "QBITTORRENT_API_KEY": ("qbittorrent_api_key", str),
             "QBITTORRENT_SAVE_PATH": ("qbittorrent_save_path", str),
             "QBITTORRENT_CATEGORY": ("qbittorrent_category", str),
             "QBITTORRENT_TAGS": ("qbittorrent_tags", str),

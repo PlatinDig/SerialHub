@@ -28,7 +28,9 @@ async def scheduler_loop(monitor: MonitorService) -> None:
         except Exception:
             logger.exception("Monitor cycle crashed")
         try:
-            await monitor.refresh_downloads(force=True)
+            # Start the sync in the background: a slow or unreachable
+            # qBittorrent must not delay the next subscription check.
+            await monitor.sync_downloads(force=True, wait=0)
         except asyncio.CancelledError:
             raise
         except Exception:

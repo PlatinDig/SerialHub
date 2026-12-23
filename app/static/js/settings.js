@@ -11,9 +11,10 @@ export function registerSettings(register) {
   });
 }
 
-const SECRET_FIELDS = ["qbittorrent_password", "tmdb_api_key", "kinopoisk_api_key", "prowlarr_api_key"];
+const SECRET_FIELDS = ["qbittorrent_password", "qbittorrent_api_key", "tmdb_api_key", "kinopoisk_api_key", "prowlarr_api_key"];
 const SECRET_PLACEHOLDERS = {
   qbittorrent_password: "Пароль WebUI qBittorrent",
+  qbittorrent_api_key: "API-ключ из qBittorrent 5.2+",
   tmdb_api_key: "API-ключ v3 или Read Access Token v4",
   kinopoisk_api_key: "Токен из dashboard.poiskkino.dev",
   prowlarr_api_key: "API-ключ Prowlarr",
@@ -119,8 +120,8 @@ function asideHtml(status) {
     <section class="panel">
       <div class="panel-head"><h2 class="panel-title">Как это работает</h2></div>
       <div class="aside-list">
-        <div class="aside-tip"><strong>qBittorrent.</strong> Включите WebUI: «Настройки → Веб-интерфейс». Если СериалХаб запущен в Docker, адрес локального qBittorrent — <code>http://host.docker.internal:8080</code>, а не <code>localhost</code>.</div>
-        <div class="aside-tip"><strong>Jellyfin.</strong> Укажите в qBittorrent папку сохранения, которую видит Jellyfin, и добавьте её как библиотеку «Сериалы». Новые файлы появятся после обновления библиотеки.</div>
+        <div class="aside-tip"><strong>qBittorrent.</strong> Включите WebUI: «Настройки → Веб-интерфейс». В qBittorrent 5.2+ можно вместо логина и пароля указать API-ключ (WebUI → API-ключи). Если СериалХаб запущен в Docker, адрес локального qBittorrent — <code>http://host.docker.internal:8080</code>, а не <code>localhost</code>.</div>
+        <div class="aside-tip"><strong>Jellyfin.</strong> В медиатеку «Сериалы» добавляйте ту же папку, что указана в «Папке сохранения» (или папку загрузок qBittorrent по умолчанию). Каждая раздача ложится туда отдельной папкой с названием сериала — не выбирайте промежуточную папку вроде «Сериалы» внутри библиотеки, иначе Jellyfin покажет её как сериал.</div>
         <div class="aside-tip"><strong>TMDB.</strong> Бесплатный ключ выдаётся в личном кабинете <a class="link" href="https://www.themoviedb.org/settings/api" target="_blank" rel="noopener noreferrer">themoviedb.org → API</a>. Подойдёт ключ v3 или токен v4.</div>
         <div class="aside-tip"><strong>Кинопоиск.</strong> Альтернативный источник метаданных. Токен выдаётся в <a class="link" href="https://dashboard.poiskkino.dev" target="_blank" rel="noopener noreferrer">dashboard.poiskkino.dev</a>; запросы идут через API <code>api.poiskkino.dev</code>.</div>
         <div class="aside-tip"><strong>Prowlarr.</strong> Необязателен: если он у вас есть, СериалХаб будет искать раздачи и через него, объединяя результаты с Rutor.</div>
@@ -142,6 +143,7 @@ async function renderSettings(root) {
   const status = state.status || {};
 
   const qbitSet = Boolean(values.qbittorrent_password_set);
+  const qbitApiKeySet = Boolean(values.qbittorrent_api_key_set);
   const tmdbSet = Boolean(values.tmdb_api_key_set);
   const kinopoiskSet = Boolean(values.kinopoisk_api_key_set);
   const prowlarrSet = Boolean(values.prowlarr_api_key_set);
@@ -162,16 +164,17 @@ async function renderSettings(root) {
             <div class="settings-section-icon">${icon("server")}</div>
             <div>
               <h2>qBittorrent</h2>
-              <p>Куда добавлять раздачи. Нужен включённый WebUI qBittorrent (обычно порт 8080).</p>
+              <p>Куда добавлять раздачи. Нужен включённый WebUI qBittorrent (обычно порт 8080). Авторизация — по API-ключу (qBittorrent 5.2+) или по логину и паролю.</p>
             </div>
           </div>
           <div class="form-grid">
             ${textField({ name: "qbittorrent_url", label: "Адрес WebUI", value: values.qbittorrent_url, placeholder: "http://localhost:8080", span: true, hint: "Полный URL с http:// или https://. В Docker для qBittorrent на хосте используйте <code>http://host.docker.internal:8080</code>." })}
+            ${textField({ name: "qbittorrent_api_key", label: "API-ключ (необязательно)", secret: true, clearable: true, secretSet: qbitApiKeySet, spellcheck: "false", span: true, placeholder: SECRET_PLACEHOLDERS.qbittorrent_api_key, hint: "Если указан, СериалХаб авторизуется по API-ключу (заголовок <code>Authorization: Bearer</code>) без входа по логину и паролю. Ключ создаётся в qBittorrent 5.2+: «Настройки → WebUI → API-ключи» (или через <code>POST /api/v2/app/rotateAPIKey</code>). Если ключ не подойдёт, используется логин и пароль ниже." })}
             ${textField({ name: "qbittorrent_username", label: "Логин", value: values.qbittorrent_username, placeholder: "admin", autocomplete: "username" })}
-            ${textField({ name: "qbittorrent_password", label: "Пароль", secret: true, clearable: true, secretSet: qbitSet, placeholder: SECRET_PLACEHOLDERS.qbittorrent_password })}
-            ${textField({ name: "qbittorrent_save_path", label: "Папка сохранения", value: values.qbittorrent_save_path, placeholder: "Например, /downloads/Сериалы", hint: "Путь на стороне qBittorrent. Пусто — папка по умолчанию из qBittorrent." })}
-            ${textField({ name: "qbittorrent_category", label: "Категория", value: values.qbittorrent_category, placeholder: "Сериалы", hint: "Создаётся автоматически, если её ещё нет." })}
-            ${textField({ name: "qbittorrent_tags", label: "Дополнительные теги", value: values.qbittorrent_tags, placeholder: "serialhub", hint: "Через запятую. Тег <code>serialhub</code> добавляется всегда, чтобы отслеживать прогресс." })}
+            ${textField({ name: "qbittorrent_password", label: "Пароль", secret: true, clearable: true, secretSet: qbitSet, spellcheck: "false", placeholder: SECRET_PLACEHOLDERS.qbittorrent_password })}
+            ${textField({ name: "qbittorrent_save_path", label: "Папка сохранения", value: values.qbittorrent_save_path, placeholder: "Например, /downloads (корень медиатеки Jellyfin)", hint: "Путь на стороне qBittorrent. Должен совпадать с папкой медиатеки Jellyfin (её корнем): каждая раздача сохраняется сюда отдельной папкой с названием сериала. Пусто — папка загрузок qBittorrent по умолчанию (тоже без промежуточной папки «Сериалы»)." })}
+            ${textField({ name: "qbittorrent_category", label: "Категория", value: values.qbittorrent_category, placeholder: "Необязательно", hint: "Метка для фильтрации в qBittorrent. Создаётся автоматически, если её ещё нет; на папку сохранения не влияет." })}
+            ${textField({ name: "qbittorrent_tags", label: "Дополнительные теги", value: values.qbittorrent_tags, placeholder: "serialhub", span: true, hint: "Через запятую. Тег <code>serialhub</code> добавляется всегда, чтобы отслеживать прогресс." })}
             <div class="field span-2">
               ${switchField({ name: "qbittorrent_verify_ssl", label: "Проверять SSL-сертификат", text: "Отключите только если qBittorrent использует самоподписанный сертификат.", checked: Boolean(values.qbittorrent_verify_ssl) })}
             </div>
@@ -534,6 +537,8 @@ async function renderSettings(root) {
       overrides.qbittorrent_verify_ssl = data.qbittorrent_verify_ssl;
       const pw = inputOf("qbittorrent_password")?.value.trim();
       if (pw) overrides.qbittorrent_password = pw;
+      const apiKey = inputOf("qbittorrent_api_key")?.value.trim();
+      if (apiKey) overrides.qbittorrent_api_key = apiKey;
     } else if (service === "tmdb") {
       const key = inputOf("tmdb_api_key")?.value.trim();
       if (key) overrides.tmdb_api_key = key;

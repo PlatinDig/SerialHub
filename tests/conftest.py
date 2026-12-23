@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import sys
@@ -90,6 +91,14 @@ class FakeQbit:
         self.down = False
         self.overrides: dict[str, Any] | None = None
         self.version = "v5.0.0"
+        self.delay = 0.0
+        self.test_calls = 0
+        self.torrents_info_calls = 0
+        self.category_calls = 0
+
+    async def _maybe_delay(self) -> None:
+        if self.delay > 0:
+            await asyncio.sleep(self.delay)
 
     def _hash_for(self, url: str) -> str:
         info_hash = extract_info_hash(url)
@@ -98,9 +107,12 @@ class FakeQbit:
         return make_hash(url)
 
     async def add_torrent(self, *, url: str, tag: str, save_path: str = "", category: str = "", tags: str = "") -> dict[str, Any]:
+        await self._maybe_delay()
         if self.down:
             raise QBittorrentError("Не удалось подключиться к qBittorrent (ConnectError). Проверьте адрес и доступность WebUI.")
         self.add_calls.append({"url": url, "tag": tag, "save_path": save_path, "category": category, "tags": tags})
+        if category:
+            self.category_calls += 1
         info_hash = self._hash_for(url)
         if info_hash in self.torrents:
             raise TorrentExistsError("Эта раздача уже есть в qBittorrent.")
@@ -121,6 +133,8 @@ class FakeQbit:
         return dict(torrent)
 
     async def torrents_info(self, *, tag: str | None = None, hashes: list[str] | None = None) -> list[dict[str, Any]]:
+        await self._maybe_delay()
+        self.torrents_info_calls += 1
         if self.down:
             raise QBittorrentError("Не удалось подключиться к qBittorrent (ConnectError). Проверьте адрес и доступность WebUI.")
         items = [dict(t) for t in self.torrents.values()]
@@ -132,6 +146,8 @@ class FakeQbit:
         return items
 
     async def test_connection(self) -> dict[str, Any]:
+        await self._maybe_delay()
+        self.test_calls += 1
         if self.down:
             raise QBittorrentError("Не удалось подключиться к qBittorrent (ConnectError). Проверьте адрес и доступность WebUI.")
         return {

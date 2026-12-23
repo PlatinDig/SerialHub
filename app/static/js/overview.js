@@ -54,10 +54,10 @@ export function journalListHtml(events, { compact = false } = {}) {
 function onboardingHtml({ qbitOk, metaOk, hasSubs }) {
   if (qbitOk && metaOk && hasSubs) return "";
   const steps = [
-    { done: qbitOk, title: "Подключить qBittorrent", text: "Адрес WebUI, логин и пароль в настройках" },
+    { done: qbitOk, title: "Подключить qBittorrent", text: "Адрес WebUI, API-ключ или логин и пароль в настройках" },
     { done: metaOk, title: "Добавить ключ метаданных", text: "TMDB или Кинопоиск: каталог, постеры и даты выхода серий" },
     { done: hasSubs, title: "Выбрать первый сериал", text: "Подписка сама найдёт и скачает серии" },
-    { done: false, title: "Подключить Jellyfin", text: "Укажите папку загрузок как библиотеку" },
+    { done: false, title: "Подключить Jellyfin", text: "Укажите папку сохранения как корень медиатеки" },
   ];
   let title = "Настройте СериалХаб за пару минут";
   let text = "Осталось подключить сервисы — и новые серии любимых российских сериалов будут появляться в Jellyfin без вашего участия.";

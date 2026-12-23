@@ -274,6 +274,7 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
                 task.cancel()
                 with suppress(asyncio.CancelledError):
                     await task
+            await monitor.close()
 
     application = FastAPI(
         title=f"{APP_NAME} API",
@@ -311,16 +312,7 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
     @api.get("/status")
     async def status() -> dict[str, Any]:
         eff = settings.effective()
-
-        async def qbit_status() -> dict[str, Any]:
-            client = QBittorrentClient.from_settings(settings, timeout=3.0)
-            try:
-                info = await client.test_connection()
-                return {"configured": True, "ok": True, "version": info.get("version"), "error": None}
-            except QBittorrentError as exc:
-                return {"configured": True, "ok": False, "version": None, "error": str(exc)}
-
-        qbit = await qbit_status()
+        qbit = await monitor.qbit_status()
         return {
             "app": APP_NAME,
             "version": APP_VERSION,
@@ -358,15 +350,18 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
             updated = settings.update(patch, clear_fields)
         except SettingsError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        monitor.invalidate_qbit_status()
         return {"values": updated}
 
     @api.post("/settings/test")
     async def test_settings(body: TestConnectionIn) -> dict[str, Any]:
         overrides = body.overrides or {}
         if body.service == "qbittorrent":
+            client: QBittorrentClient | None = None
             try:
                 client = QBittorrentClient.from_settings(settings, overrides=overrides, timeout=8.0)
                 info = await client.test_connection()
+                monitor.invalidate_qbit_status()
                 return {
                     "ok": True,
                     "message": f"qBittorrent {info.get('version') or ''} на связи".strip(),
@@ -376,6 +371,11 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
                 return {"ok": False, "message": str(exc)}
             except Exception as exc:  # e.g. malformed URL
                 return {"ok": False, "message": f"Не удалось проверить qBittorrent: {exc}"}
+            finally:
+                close = getattr(client, "aclose", None)
+                if callable(close):
+                    with suppress(Exception):
+                        await close()
 
         if body.service == "tmdb":
             key = str(overrides.get("tmdb_api_key") or "").strip() or None
@@ -588,7 +588,7 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
 
     @api.get("/subscriptions")
     async def list_subscriptions() -> dict[str, Any]:
-        qbit = await monitor.refresh_downloads()
+        qbit = await monitor.sync_downloads()
         subs, downloads = _downloads_by_sub()
         interval = int(settings.effective().get("monitor_interval_minutes") or 30)
         return {
@@ -671,7 +671,7 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
     @api.post("/subscriptions/check-all")
     async def check_all() -> dict[str, Any]:
         summaries = await monitor.run_cycle(force=True)
-        await monitor.refresh_downloads(force=True)
+        await monitor.sync_downloads(force=True)
         return {
             "checked": len(summaries),
             "results": [_public_check(item) for item in summaries],
@@ -722,7 +722,7 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
             summary = await monitor.check_subscription(sub_id, manual=True)
         except SubscriptionNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        await monitor.refresh_downloads(force=True)
+        await monitor.sync_downloads(force=True)
         sub = db.get_subscription(sub_id)
         return {
             "check": _public_check(summary),
@@ -752,7 +752,7 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
 
     @api.get("/stats")
     async def stats() -> dict[str, Any]:
-        qbit = await monitor.refresh_downloads()
+        qbit = await monitor.sync_downloads()
         subs = db.list_subscriptions()
         downloads = db.list_downloads()
         public_downloads = [serialize_download(d) for d in downloads]

@@ -5,12 +5,13 @@ import copy
 import logging
 import time
 import uuid
+from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .config import QUALITY_VALUES
 from .db import Database, utcnow
-from .providers import ProviderManager, Release, format_size
+from .providers import ProviderManager, Release, format_size, magnet_with_title
 from .qbittorrent import QBittorrentClient, QBittorrentError, TorrentExistsError
 from .release_parser import (
     add_coverage,
@@ -28,6 +29,14 @@ logger = logging.getLogger("serialhub.monitor")
 
 MAX_GRABS_PER_CHECK = 5
 REFRESH_CACHE_SECONDS = 2.0
+# How long API requests are willing to wait for a background refresh. If
+# qBittorrent is slow/unavailable the API answers immediately with the last
+# known state instead of freezing the UI.
+REFRESH_WAIT_SECONDS = 0.2
+PROBE_WAIT_SECONDS = 0.3
+QBIT_STATUS_TTL = 20.0
+QBIT_TIMEOUT_SECONDS = 6.0
+SLOW_CALL_SECONDS = 0.8
 
 
 class MonitorError(Exception):
@@ -84,6 +93,120 @@ class MonitorService:
         self.lock = asyncio.Lock()
         self._refresh_lock = asyncio.Lock()
         self._last_refresh = 0.0
+        self._last_refresh_result: dict[str, Any] | None = None
+        self._refresh_slow = False
+        self._refresh_task: asyncio.Task[Any] | None = None
+        # Reused qBittorrent client (keeps cookies / API key session alive).
+        self._qbit_client: Any | None = None
+        self._qbit_client_key: tuple[Any, ...] | None = None
+        # Cached /api/status probe for qBittorrent.
+        self._qbit_status: dict[str, Any] = {"key": None, "at": 0.0, "data": None}
+        self._qbit_status_task: asyncio.Task[Any] | None = None
+        self._qbit_task_key: tuple[Any, ...] | None = None
+        self._qbit_probe_slow = False
+
+    async def close(self) -> None:
+        """Stop background tasks and release the shared HTTP client."""
+        for attr in ("_refresh_task", "_qbit_status_task"):
+            task = getattr(self, attr)
+            setattr(self, attr, None)
+            if task is not None and not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+        client = self._qbit_client
+        self._qbit_client = None
+        self._qbit_client_key = None
+        if client is not None:
+            close = getattr(client, "aclose", None)
+            if callable(close):
+                with suppress(Exception):
+                    await close()
+
+    @staticmethod
+    def _qbit_config_key(cfg: dict[str, Any]) -> tuple[Any, ...]:
+        return (
+            str(cfg.get("qbittorrent_url") or ""),
+            str(cfg.get("qbittorrent_username") or ""),
+            str(cfg.get("qbittorrent_password") or ""),
+            str(cfg.get("qbittorrent_api_key") or ""),
+            bool(cfg.get("qbittorrent_verify_ssl", True)),
+        )
+
+    async def _qbit_client_for(self, cfg: dict[str, Any]) -> Any:
+        key = self._qbit_config_key(cfg)
+        if self._qbit_client is not None and self._qbit_client_key == key:
+            return self._qbit_client
+        old = self._qbit_client
+        self._qbit_client = None
+        self._qbit_client_key = None
+        if old is not None:
+            close = getattr(old, "aclose", None)
+            if callable(close):
+                with suppress(Exception):
+                    await close()
+        client = QBittorrentClient.from_settings(self.settings, timeout=QBIT_TIMEOUT_SECONDS)
+        self._qbit_client = client
+        self._qbit_client_key = key
+        return client
+
+    def invalidate_qbit_status(self) -> None:
+        self._qbit_status = {"key": None, "at": 0.0, "data": None}
+        self._qbit_probe_slow = False
+
+    async def _run_qbit_probe(self, key: tuple[Any, ...], cfg: dict[str, Any]) -> None:
+        started = time.monotonic()
+        try:
+            client = await self._qbit_client_for(cfg)
+            info = await client.test_connection()
+            data: dict[str, Any] = {
+                "configured": True,
+                "ok": True,
+                "version": info.get("version"),
+                "error": None,
+            }
+        except QBittorrentError as exc:
+            data = {"configured": True, "ok": False, "version": None, "error": str(exc)}
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("qBittorrent status probe failed: %s", exc)
+            data = {
+                "configured": True,
+                "ok": False,
+                "version": None,
+                "error": f"Не удалось проверить qBittorrent: {exc}",
+            }
+        elapsed = time.monotonic() - started
+        if self._qbit_task_key == key:
+            self._qbit_status = {"key": key, "at": time.monotonic(), "data": data}
+            self._qbit_probe_slow = elapsed > SLOW_CALL_SECONDS or not data["ok"]
+
+    async def qbit_status(self, *, wait: float = PROBE_WAIT_SECONDS) -> dict[str, Any]:
+        """Cached qBittorrent status that never blocks the UI for long."""
+        cfg = self.settings.effective()
+        key = self._qbit_config_key(cfg)
+        cached = self._qbit_status
+        now = time.monotonic()
+        if cached["data"] is not None and cached["key"] == key and now - cached["at"] < QBIT_STATUS_TTL:
+            return dict(cached["data"])
+        task = self._qbit_status_task
+        if task is None or task.done() or self._qbit_task_key != key:
+            self._qbit_task_key = key
+            self._qbit_status_task = asyncio.create_task(
+                self._run_qbit_probe(key, cfg), name="serialhub-qbit-status"
+            )
+            task = self._qbit_status_task
+        if wait > 0 and not self._qbit_probe_slow:
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(asyncio.shield(task), timeout=wait)
+            if not task.done():
+                # Don't make every following poll wait again while the probe is slow.
+                self._qbit_probe_slow = True
+        cached = self._qbit_status
+        if cached["data"] is not None and cached["key"] == key:
+            return dict(cached["data"])
+        return {"configured": True, "ok": False, "version": None, "error": None}
 
     # ------------------------------------------------------------------
     # Creation / subscription management
@@ -234,6 +357,9 @@ class MonitorService:
         fetch_url = release.fetch_url
         if not fetch_url:
             raise GrabError("У раздачи нет magnet-ссылки или URL для скачивания")
+        # Rutor magnets carry "dn=rutor.info"; rewrite it so qBittorrent (and
+        # therefore Jellyfin) sees the real release name instead.
+        fetch_url = magnet_with_title(fetch_url, release.title) or fetch_url
 
         resolved = (
             [list(map(int, r)) for r in resolved_ranges]
@@ -245,7 +371,7 @@ class MonitorService:
         base_tags = str(cfg.get("qbittorrent_tags") or "")
         qbit_tag = f"serialhub-{sub_id}-{uuid.uuid4().hex[:8]}"
         tags = ",".join(part for part in ("serialhub", base_tags) if part)
-        client = QBittorrentClient.from_settings(self.settings)
+        client = await self._qbit_client_for(cfg)
         try:
             torrent = await client.add_torrent(
                 url=fetch_url,
@@ -526,18 +652,27 @@ class MonitorService:
     async def run_cycle(self, *, force: bool = False) -> list[dict[str, Any]]:
         interval = int(self.settings.effective().get("monitor_interval_minutes") or 30)
         summaries: list[dict[str, Any]] = []
-        async with self.lock:
-            for sub in self.db.list_subscriptions():
-                if not sub.get("monitored"):
+        for sub in self.db.list_subscriptions():
+            if not sub.get("monitored"):
+                continue
+            if not force and not self._is_due(sub, interval):
+                continue
+            # Lock per subscription so UI actions (delete, manual check, new
+            # subscription) don't wait for the whole multi-series cycle.
+            async with self.lock:
+                current = self.db.get_subscription(sub["id"])
+                if not current or not current.get("monitored"):
                     continue
-                if not force and not self._is_due(sub, interval):
+                if not force and not self._is_due(current, interval):
                     continue
                 try:
-                    summary = await self._check_locked(sub, manual=force, initial=False, refresh_meta=True)
+                    summary = await self._check_locked(
+                        current, manual=force, initial=False, refresh_meta=True
+                    )
                 except Exception as exc:
                     logger.exception("Check failed for subscription %s", sub["id"])
                     message = f"Внутренняя ошибка проверки: {exc.__class__.__name__}"
-                    self._record_error(sub, message, manual=force)
+                    self._record_error(current, message, manual=force)
                     self.db.update_subscription(
                         sub["id"], {"last_checked_at": utcnow(), "last_status": "error", "last_error": message}
                     )
@@ -556,6 +691,49 @@ class MonitorService:
     # qBittorrent progress
     # ------------------------------------------------------------------
 
+    def _remember_refresh(self, result: dict[str, Any], *, slow: bool) -> None:
+        self._last_refresh_result = dict(result)
+        self._refresh_slow = slow
+
+    def downloads_refresh_state(self) -> dict[str, Any]:
+        if self._last_refresh_result is not None:
+            return dict(self._last_refresh_result)
+        return {"ok": True, "error": None, "updated": 0, "pending": True}
+
+    def _schedule_downloads_refresh(self, *, force: bool = False) -> None:
+        task = self._refresh_task
+        if task is not None and not task.done():
+            return
+        if not force and time.monotonic() - self._last_refresh < REFRESH_CACHE_SECONDS:
+            return
+        self._refresh_task = asyncio.create_task(
+            self._background_refresh(force), name="serialhub-qbit-refresh"
+        )
+
+    async def _background_refresh(self, force: bool) -> None:
+        try:
+            await self.refresh_downloads(force=force)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("qBittorrent progress sync crashed")
+
+    async def sync_downloads(self, *, force: bool = False, wait: float = REFRESH_WAIT_SECONDS) -> dict[str, Any]:
+        """Refresh progress in the background and return the last known state.
+
+        Fast local qBittorrent answers within `wait`; a slow or unreachable
+        instance never blocks the HTTP handler for longer than that.
+        """
+        self._schedule_downloads_refresh(force=force)
+        task = self._refresh_task
+        if task is not None and not task.done() and wait > 0 and not self._refresh_slow:
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(asyncio.shield(task), timeout=wait)
+            if not task.done():
+                # Slow qBittorrent: answer subsequent requests from the cache.
+                self._refresh_slow = True
+        return self.downloads_refresh_state()
+
     async def refresh_downloads(self, *, force: bool = False) -> dict[str, Any]:
         if not force and time.monotonic() - self._last_refresh < REFRESH_CACHE_SECONDS:
             return {"ok": True, "error": None, "skipped": True}
@@ -563,14 +741,31 @@ class MonitorService:
             if not force and time.monotonic() - self._last_refresh < REFRESH_CACHE_SECONDS:
                 return {"ok": True, "error": None, "skipped": True}
             downloads = self.db.list_downloads()
-            self._last_refresh = time.monotonic()
+            started = time.monotonic()
+            self._last_refresh = started
             if not downloads:
-                return {"ok": True, "error": None, "updated": 0}
+                result = {"ok": True, "error": None, "updated": 0}
+                self._remember_refresh(result, slow=False)
+                return result
             try:
-                client = QBittorrentClient.from_settings(self.settings, timeout=10.0)
+                cfg = self.settings.effective()
+                client = await self._qbit_client_for(cfg)
                 torrents = await client.torrents_info(tag="serialhub")
             except QBittorrentError as exc:
-                return {"ok": False, "error": str(exc), "updated": 0}
+                result = {"ok": False, "error": str(exc), "updated": 0}
+                self._remember_refresh(result, slow=True)
+                return result
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.exception("qBittorrent progress sync failed")
+                result = {
+                    "ok": False,
+                    "error": f"Ошибка синхронизации с qBittorrent ({exc.__class__.__name__})",
+                    "updated": 0,
+                }
+                self._remember_refresh(result, slow=True)
+                return result
             by_hash: dict[str, dict[str, Any]] = {}
             for torrent in torrents:
                 h = str(torrent.get("hash") or "").lower()
@@ -599,7 +794,9 @@ class MonitorService:
                         fields["info_hash"] = found_hash
                     updated += 1
                 self.db.update_download(download["id"], fields)
-            return {"ok": True, "error": None, "updated": updated}
+            result = {"ok": True, "error": None, "updated": updated}
+            self._remember_refresh(result, slow=(time.monotonic() - started) > SLOW_CALL_SECONDS)
+            return result
 
 
 def _qbit_fields(torrent: dict[str, Any]) -> dict[str, Any]:

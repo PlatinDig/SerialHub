@@ -1,6 +1,6 @@
 services:
   serialhub:
-    image: platondig/serialhub:1.1.0
+    image: platondig/serialhub:1.2.0
     build: .
     container_name: serialhub
     restart: unless-stopped
@@ -17,6 +17,7 @@ services:
       QBITTORRENT_URL: "${QBITTORRENT_URL:-http://host.docker.internal:8080}"
       QBITTORRENT_USERNAME: "${QBITTORRENT_USERNAME:-admin}"
       QBITTORRENT_PASSWORD: "${QBITTORRENT_PASSWORD:-}"
+      QBITTORRENT_API_KEY: "${QBITTORRENT_API_KEY:-}"
       # Необязательные стартовые значения; дальше всё можно менять в веб-интерфейсе.
       TMDB_API_KEY: "${TMDB_API_KEY:-}"
       KINOPOISK_API_KEY: "${KINOPOISK_API_KEY:-}"

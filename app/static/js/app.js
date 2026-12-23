@@ -130,12 +130,10 @@ function setupPolling() {
     if (busy || document.visibilityState !== "visible" || hasOpenModal()) return;
     busy = true;
     try {
-      await refreshStatus();
-      await refreshSubscriptions();
-      if (state.route === "overview" || state.route === "subscriptions") {
-        await refreshStats();
-        if (state.route === "overview") emit("poll");
-      }
+      const jobs = [refreshStatus(), refreshSubscriptions()];
+      if (state.route === "overview" || state.route === "subscriptions") jobs.push(refreshStats());
+      await Promise.allSettled(jobs);
+      if (state.route === "overview") emit("poll");
     } catch (err) {
       console.warn("poll failed", err);
     } finally {

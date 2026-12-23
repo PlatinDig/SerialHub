@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+import time
+
 import httpx
 import pytest
 
@@ -24,7 +27,7 @@ def manual_payload(release, **extra):
 def test_health_status_and_static(client):
     r = client.get("/api/health")
     assert r.status_code == 200
-    assert r.json() == {"status": "ok", "app": "СериалХаб", "version": "1.1.0"}
+    assert r.json() == {"status": "ok", "app": "СериалХаб", "version": "1.2.0"}
     assert r.headers["x-content-type-options"] == "nosniff"
     assert r.headers["cache-control"] == "no-store"
 
@@ -67,6 +70,80 @@ def test_status_reports_qbit_failure(client, fake_qbit):
     assert "qBittorrent" in status["qbittorrent"]["error"]
 
 
+def test_status_caches_qbit_probe_and_invalidates_on_settings_change(client, fake_qbit):
+    fake_qbit.test_calls = 0
+    for _ in range(3):
+        status = client.get("/api/status").json()
+        assert status["qbittorrent"]["ok"] is True
+    # Repeated polling uses the cached probe instead of logging in every time.
+    assert fake_qbit.test_calls == 1
+
+    # Saving qBittorrent settings drops the cache so the next status is fresh.
+    r = client.put("/api/settings", json={"qbittorrent_url": "http://qb-new:8080"})
+    assert r.status_code == 200
+    status = client.get("/api/status").json()
+    assert status["qbittorrent"]["ok"] is True
+    assert fake_qbit.test_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_slow_qbit_does_not_block_status_and_subscriptions(app, fake_providers, fake_qbit):
+    transport = httpx.ASGITransport(app=app)
+    monitor = app.state.monitor
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+        fake_providers.releases = [make_release(1, "Мажор [S02] (2026) WEB-DL 1080p", seeders=20)]
+        created = await c.post("/api/subscriptions", json={"title": "Мажор", "tmdb_id": 200})
+        assert created.status_code == 201
+        sub_id = created.json()["subscription"]["id"]
+
+        fake_qbit.delay = 0.6
+        fake_qbit.test_calls = 0
+        fake_qbit.torrents_info_calls = 0
+
+        # /api/status waits at most PROBE_WAIT_SECONDS for a slow qBittorrent.
+        started = time.monotonic()
+        r = await c.get("/api/status")
+        elapsed = time.monotonic() - started
+        assert r.status_code == 200
+        assert elapsed < 0.45
+        # The UI is not re-probed on every poll while the first probe is still running.
+        started = time.monotonic()
+        r = await c.get("/api/status")
+        assert r.status_code == 200
+        assert time.monotonic() - started < 0.15
+        assert fake_qbit.test_calls <= 1
+
+        # Simulate the 2-second progress cache expiring.
+        monitor._last_refresh = 0.0
+        # /api/subscriptions kicks off a background sync and returns quickly.
+        started = time.monotonic()
+        r = await c.get("/api/subscriptions")
+        elapsed = time.monotonic() - started
+        assert r.status_code == 200
+        assert elapsed < 0.35
+        assert r.json()["items"][0]["id"] == sub_id
+        # While the slow sync is in flight, the next poll answers from the cache at once.
+        started = time.monotonic()
+        r = await c.get("/api/subscriptions")
+        assert r.status_code == 200
+        assert time.monotonic() - started < 0.15
+        assert monitor._refresh_task is not None and not monitor._refresh_task.done()
+
+        # /api/stats uses the same non-blocking path.
+        started = time.monotonic()
+        r = await c.get("/api/stats")
+        assert r.status_code == 200
+        assert time.monotonic() - started < 0.15
+
+        # Once the background refresh finishes, the stored progress is updated.
+        await asyncio.sleep(0.7)
+        state = monitor.downloads_refresh_state()
+        assert state["ok"] is True and state["updated"] == 1
+        assert fake_qbit.torrents_info_calls == 1
+
+    await monitor.close()
+
+
 # ---------------------------------------------------------------------------
 # Settings
 # ---------------------------------------------------------------------------
@@ -76,9 +153,11 @@ def test_settings_mask_secrets_and_persist(client, app):
     values = client.get("/api/settings").json()["values"]
     assert "tmdb_api_key" not in values
     assert "qbittorrent_password" not in values
+    assert "qbittorrent_api_key" not in values
     assert "prowlarr_api_key" not in values
     assert values["tmdb_api_key_set"] is True
     assert values["qbittorrent_password_set"] is False
+    assert values["qbittorrent_api_key_set"] is False
     assert values["prowlarr_api_key_set"] is False
     assert values["qbittorrent_url"] == "http://localhost:8080"
     assert values["monitor_interval_minutes"] == 30
@@ -88,6 +167,7 @@ def test_settings_mask_secrets_and_persist(client, app):
         json={
             "qbittorrent_url": "http://qb.local:8080/",
             "qbittorrent_password": "s3cret",
+            "qbittorrent_api_key": "qbt-api-key",
             "qbittorrent_save_path": "/downloads/Сериалы",
             "qbittorrent_tags": "serialhub,сериалы",
             "monitor_interval_minutes": 15,
@@ -102,6 +182,8 @@ def test_settings_mask_secrets_and_persist(client, app):
     values = r.json()["values"]
     assert values["qbittorrent_url"] == "http://qb.local:8080"
     assert values["qbittorrent_password_set"] is True
+    assert values["qbittorrent_api_key_set"] is True
+    assert "qbittorrent_api_key" not in values
     assert values["tmdb_api_key_set"] is True
     assert values["prowlarr_api_key_set"] is True
     assert values["monitor_interval_minutes"] == 15
@@ -111,6 +193,7 @@ def test_settings_mask_secrets_and_persist(client, app):
 
     eff = app.state.settings.effective()
     assert eff["qbittorrent_password"] == "s3cret"
+    assert eff["qbittorrent_api_key"] == "qbt-api-key"
     assert eff["tmdb_api_key"] == "new-tmdb-key"
     assert eff["prowlarr_api_key"] == "prowlarr-key"
     assert eff["prowlarr_url"] == "http://prowlarr.local:9696"
@@ -121,24 +204,31 @@ def test_settings_mask_secrets_and_persist(client, app):
     assert status["monitor"] == {"enabled": False, "interval_minutes": 15}
 
     # Empty secret values mean "keep the stored one".
-    r = client.put("/api/settings", json={"qbittorrent_password": "", "tmdb_api_key": "   ", "prowlarr_api_key": ""})
+    r = client.put(
+        "/api/settings",
+        json={"qbittorrent_password": "", "qbittorrent_api_key": "  ", "tmdb_api_key": "   ", "prowlarr_api_key": ""},
+    )
     assert r.status_code == 200
     values = r.json()["values"]
     assert values["qbittorrent_password_set"] is True
+    assert values["qbittorrent_api_key_set"] is True
     assert values["tmdb_api_key_set"] is True
     assert values["prowlarr_api_key_set"] is True
     assert app.state.settings.effective()["qbittorrent_password"] == "s3cret"
+    assert app.state.settings.effective()["qbittorrent_api_key"] == "qbt-api-key"
 
     # clear_fields removes secrets for good.
-    r = client.put("/api/settings", json={"clear_fields": ["tmdb_api_key", "prowlarr_api_key"]})
+    r = client.put("/api/settings", json={"clear_fields": ["tmdb_api_key", "prowlarr_api_key", "qbittorrent_api_key"]})
     assert r.status_code == 200
     values = r.json()["values"]
     assert values["tmdb_api_key_set"] is False
     assert values["prowlarr_api_key_set"] is False
+    assert values["qbittorrent_api_key_set"] is False
     assert values["qbittorrent_password_set"] is True
     eff = app.state.settings.effective()
     assert eff["tmdb_api_key"] == ""
     assert eff["prowlarr_api_key"] == ""
+    assert eff["qbittorrent_api_key"] == ""
     assert client.get("/api/status").json()["tmdb"]["configured"] is False
 
 
@@ -172,11 +262,25 @@ def test_settings_ignores_unknown_fields_and_allows_empty_prowlarr(client, app):
 
 def test_settings_connection_tests(client, app, fake_qbit, fake_providers, fake_tmdb):
     fake_providers.releases = [make_release(1, "Мажор [S05] (2026) WEBRip 1080p")]
-    r = client.post("/api/settings/test", json={"service": "qbittorrent", "overrides": {"qbittorrent_url": "http://override:8080", "qbittorrent_password": "pw"}})
+    r = client.post(
+        "/api/settings/test",
+        json={
+            "service": "qbittorrent",
+            "overrides": {
+                "qbittorrent_url": "http://override:8080",
+                "qbittorrent_password": "pw",
+                "qbittorrent_api_key": "override-key",
+            },
+        },
+    )
     assert r.status_code == 200
     assert r.json()["ok"] is True
     assert "v5.0.0" in r.json()["message"]
-    assert fake_qbit.overrides == {"qbittorrent_url": "http://override:8080", "qbittorrent_password": "pw"}
+    assert fake_qbit.overrides == {
+        "qbittorrent_url": "http://override:8080",
+        "qbittorrent_password": "pw",
+        "qbittorrent_api_key": "override-key",
+    }
 
     fake_qbit.down = True
     r = client.post("/api/settings/test", json={"service": "qbittorrent"})
@@ -377,7 +481,7 @@ def test_create_subscription_with_release(client, fake_qbit, fake_tmdb):
     assert len(fake_qbit.add_calls) == 1
     call = fake_qbit.add_calls[0]
     assert call["url"] == release.magnet
-    assert call["category"] == "Сериалы"
+    assert call["category"] == ""
     assert "serialhub" in call["tags"].split(",")
     assert call["tag"].startswith(f"serialhub-{sub['id']}-")
     assert call["save_path"] == ""

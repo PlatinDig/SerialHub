@@ -15,6 +15,7 @@ from app.providers import (
     dedupe_releases,
     extract_info_hash,
     format_size,
+    magnet_with_title,
     parse_prowlarr_results,
     parse_rutor_date,
     parse_rutor_html,
@@ -33,7 +34,7 @@ RUTOR_HTML = f"""
   <tr class="gai">
     <td>12 Дек 26</td>
     <td><a href="/torrent/100">Мажор [S05] (2026) WEBRip 1080p от ExKinoRay</a></td>
-    <td><a href="magnet:?xt=urn:btih:{HASH_A}&amp;dn=major">M</a>
+    <td><a href="magnet:?xt=urn:btih:{HASH_A}&amp;dn=rutor.info&amp;tr=udp%3A%2F%2Ftr.test%3A80">M</a>
         <a href="/download/100">D</a></td>
     <td>1.50&nbsp;GB</td>
     <td><span class="green">12</span> <span class="red">3</span></td>
@@ -135,7 +136,13 @@ def test_parse_rutor_html():
     assert major.source_label == "Rutor"
     assert major.title == "Мажор [S05] (2026) WEBRip 1080p от ExKinoRay"
     assert major.url == "https://rutor.info/torrent/100"
-    assert major.magnet == f"magnet:?xt=urn:btih:{HASH_A}&dn=major"
+    # Rutor's "dn=rutor.info" is replaced with the real release title; trackers survive.
+    assert major.magnet == (
+        f"magnet:?xt=urn:btih:{HASH_A}"
+        "&dn=%D0%9C%D0%B0%D0%B6%D0%BE%D1%80%20%5BS05%5D%20%282026%29%20WEBRip%201080p%20%D0%BE%D1%82%20ExKinoRay"
+        "&tr=udp%3A%2F%2Ftr.test%3A80"
+    )
+    assert "rutor.info" not in major.magnet
     assert major.info_hash == HASH_A
     assert major.download_url == "https://rutor.info/download/100"
     assert major.size_bytes == int(1.5 * 1024**3)
@@ -183,6 +190,26 @@ def test_dedupe_releases_prefers_higher_score():
     assert [r.score for r in dedupe_releases([x1, x2])] == [x2.score]
 
 
+def test_magnet_with_title_rewrites_display_name():
+    source = f"magnet:?xt=urn:btih:{HASH_A}&dn=rutor.info&tr=udp%3A%2F%2Ftr.test%3A80"
+    fixed = magnet_with_title(source, "Мажор [S05] (2026) WEBRip 1080p")
+    assert fixed.startswith(f"magnet:?xt=urn:btih:{HASH_A}&dn=%D0%9C")
+    assert "rutor.info" not in fixed
+    assert fixed.endswith("&tr=udp%3A%2F%2Ftr.test%3A80")
+    assert extract_info_hash(fixed) == HASH_A
+    # Idempotent: repeated normalization gives the same link.
+    assert magnet_with_title(fixed, "Мажор [S05] (2026) WEBRip 1080p") == fixed
+    # A magnet without xt still gets a dn; a magnet without a query gets one too.
+    assert magnet_with_title(f"magnet:?tr=udp%3A%2F%2Ftr.test%3A80&dn=x", "Мажор") == (
+        "magnet:?dn=%D0%9C%D0%B0%D0%B6%D0%BE%D1%80&tr=udp%3A%2F%2Ftr.test%3A80"
+    )
+    assert magnet_with_title("magnet:?", "Мажор") == "magnet:?dn=%D0%9C%D0%B0%D0%B6%D0%BE%D1%80"
+    # Non-magnet URLs and empty titles are left untouched.
+    assert magnet_with_title("https://x.test/1.torrent", "Мажор") == "https://x.test/1.torrent"
+    assert magnet_with_title(source, "  ") == source
+    assert magnet_with_title(None, "Мажор") is None
+
+
 def test_release_from_public():
     magnet = f"magnet:?xt=urn:btih:{HASH_A}&dn=major"
     release = release_from_public(
@@ -200,8 +227,11 @@ def test_release_from_public():
     assert release.quality == "1080p"
     assert release.seeders == 7
     assert release.size_bytes == int(1.5 * 1024**3)
-    # Manual releases have no tracker URL but still can be fetched by magnet.
-    assert release.fetch_url == magnet
+    # Manual releases have no tracker URL but still can be fetched by magnet;
+    # the display name is rewritten to the release title.
+    assert release.fetch_url != magnet
+    assert release.fetch_url.startswith(f"magnet:?xt=urn:btih:{HASH_A}&dn=%D0%9C")
+    assert "dn=major" not in release.fetch_url
     assert release.parsed.full_seasons == [5]
 
     # Non-magnet strings are ignored, valid .torrent URLs are kept.

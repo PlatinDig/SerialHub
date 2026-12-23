@@ -16,8 +16,8 @@ async def test_scheduler_loop_runs_cycle_and_refreshes_downloads(monkeypatch: py
             calls.append(("cycle", force))
             raise RuntimeError("boom")  # must not kill the loop
 
-        async def refresh_downloads(self, *, force: bool = False):
-            calls.append(("refresh", force))
+        async def sync_downloads(self, *, force: bool = False, wait: float = 0.2):
+            calls.append(("refresh", force, wait))
             return {"ok": True}
 
     sleeps: list[float] = []
@@ -33,7 +33,7 @@ async def test_scheduler_loop_runs_cycle_and_refreshes_downloads(monkeypatch: py
     with pytest.raises(asyncio.CancelledError):
         await scheduler_loop(FlakyMonitor())  # type: ignore[arg-type]
 
-    assert calls == [("cycle", False), ("refresh", True)]
+    assert calls == [("cycle", False), ("refresh", True, 0)]
     assert sleeps == [2, TICK_SECONDS]
 
 
@@ -46,7 +46,7 @@ async def test_scheduler_loop_survives_refresh_errors(monkeypatch: pytest.Monkey
             calls.append("cycle")
             return []
 
-        async def refresh_downloads(self, *, force: bool = False):
+        async def sync_downloads(self, *, force: bool = False, wait: float = 0.2):
             calls.append("refresh")
             raise RuntimeError("qbit down")
 

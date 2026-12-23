@@ -203,7 +203,7 @@ export function downloadCardHtml(dl, { showSub = false } = {}) {
       <div class="progress"><div class="progress-bar ${barClass}" style="width:${pct}%"></div></div>
       <div class="dl-card-foot">
         <span>${icon("calendar")} ${esc(relativeTime(dl.added_at))}</span>
-        ${dl.status === "downloading" ? `<span>${icon("activity")} ${esc(formatSpeed(dl.download_speed))}${eta ? ` · осталось ${esc(eta)}` : ""}${dl.num_seeds !== null && dl.num_seeds !== undefined ? ` · сидов: ${dl.num_seeds}` : ""}</span>` : ""}
+        ${dl.status === "downloading" ? `<span>${icon("activity")} ${esc(formatSpeed(dl.download_speed))}${eta ? ` · осталось ${esc(eta)}` : ""}${dl.num_seeds !== null && dl.num_seeds !== undefined ? ` · сидов: ${Number(dl.num_seeds)}` : ""}</span>` : ""}
         ${dl.status === "error" ? `<span style="color:#ff8a94">${esc(dl.qbit_state || "ошибка qBittorrent")}</span>` : ""}
         <span>${esc(dl.source_label || "Rutor")}</span>
       </div>

@@ -1,9 +1,11 @@
 services:
   serialhub:
-    image: platondig/serialhub:1.2.0
+    image: platondig/serialhub:1.2.1
     build: .
     container_name: serialhub
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "${SERIALHUB_PORT:-8088}:8000"
     volumes:
@@ -12,6 +14,15 @@ services:
     environment:
       DATABASE_PATH: /data/serialhub.db
       SCHEDULER_ENABLED: "true"
+      # --- Доступ ---
+      # Пароль для входа в веб-интерфейс. Пусто — без пароля (см. README).
+      SERIALHUB_PASSWORD: "${SERIALHUB_PASSWORD:-}"
+      # Необязательный белый список Host через запятую (для reverse-proxy с доменом).
+      SERIALHUB_ALLOWED_HOSTS: "${SERIALHUB_ALLOWED_HOSTS:-}"
+      # Принудительно ставить cookie Secure (обычно достаточно HTTPS за reverse-proxy).
+      SERIALHUB_COOKIE_SECURE: "${SERIALHUB_COOKIE_SECURE:-false}"
+      # Доверять X-Forwarded-* только от указанных адресов (по умолчанию 127.0.0.1).
+      FORWARDED_ALLOW_IPS: "${FORWARDED_ALLOW_IPS:-127.0.0.1}"
       # По умолчанию qBittorrent на том же хосте. Если qBittorrent в Docker —
       # укажите имя его сервиса/контейнера, например http://qbittorrent:8080.
       QBITTORRENT_URL: "${QBITTORRENT_URL:-http://host.docker.internal:8080}"

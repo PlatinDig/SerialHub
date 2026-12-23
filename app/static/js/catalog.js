@@ -11,6 +11,7 @@ import {
   pluralRu,
   posterHtml,
   qualityBadge,
+  safeHttpUrl,
   toast,
 } from "./core.js";
 import { emit, on, refreshStatus, refreshSubscriptions, state } from "./store.js";
@@ -119,8 +120,9 @@ function seedersClass(n) {
 function torrentRowHtml(r, sets) {
   const downloaded = isDownloaded(r, sets);
   const canGrab = Boolean(r.magnet || r.download_url);
-  const title = r.url
-    ? `<a class="torrent-title" href="${esc(r.url)}" target="_blank" rel="noopener noreferrer">${esc(r.title)}</a>`
+  const safeUrl = safeHttpUrl(r.url);
+  const title = safeUrl
+    ? `<a class="torrent-title" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">${esc(r.title)}</a>`
     : `<div class="torrent-title">${esc(r.title)}</div>`;
   return `
     <div class="torrent-row">
@@ -145,7 +147,7 @@ function torrentRowHtml(r, sets) {
           : canGrab
             ? `<button class="btn btn-primary btn-sm" type="button" data-grab-release="${esc(r.id)}">${icon("download")} Скачать</button>`
             : `<button class="btn btn-sm" type="button" disabled title="Нет magnet-ссылки или торрент-файла">${icon("download")} Недоступно</button>`}
-        ${r.url ? `<a class="icon-btn" href="${esc(r.url)}" target="_blank" rel="noopener noreferrer" title="Открыть на трекере">${icon("external")}</a>` : ""}
+        ${safeUrl ? `<a class="icon-btn" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer" title="Открыть на трекере">${icon("external")}</a>` : ""}
       </div>
     </div>`;
 }

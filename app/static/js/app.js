@@ -1,6 +1,6 @@
 /* СериалХаб — точка входа: роутер, опрос состояния, каркас */
 
-import { hydrateIcons, icon, hasOpenModal, toast } from "./core.js";
+import { api, esc, hydrateIcons, icon, hasOpenModal, toast } from "./core.js";
 import {
   emit,
   refreshSettings,
@@ -93,10 +93,69 @@ async function renderRoute() {
       <div class="empty">
         <div class="empty-icon">${icon("alert-triangle")}</div>
         <h3>Не удалось открыть раздел</h3>
-        <p>${String(err.message || err)}</p>
-        <button class="btn btn-primary" type="button" onclick="location.reload()">${icon("refresh")} Перезагрузить</button>
+        <p>${esc(String(err.message || err))}</p>
+        <button class="btn btn-primary" type="button" data-action="reload-app">${icon("refresh")} Перезагрузить</button>
       </div>`;
   }
+}
+
+/* ---------- login (optional SERIALHUB_PASSWORD) ---------- */
+
+let loginShown = false;
+
+function showLogin(message = "") {
+  if (loginShown) return;
+  loginShown = true;
+  activeRoute = null;
+  if (typeof activeCleanup === "function") {
+    try { activeCleanup(); } catch (err) { console.warn(err); }
+    activeCleanup = null;
+  }
+  document.body.classList.remove("sidebar-open");
+  document.getElementById("topbar-title").textContent = "Вход";
+  document.title = "Вход — СериалХаб";
+  const root = viewEl();
+  root.innerHTML = `
+    <div class="empty" style="max-width:440px;margin:8vh auto">
+      <div class="empty-icon">${icon("shield")}</div>
+      <h3>Вход в СериалХаб</h3>
+      <p>Введите пароль доступа. Он задаётся переменной окружения <code>SERIALHUB_PASSWORD</code>.</p>
+      <form data-login-form style="display:flex;flex-direction:column;gap:12px;width:100%;max-width:320px;margin:16px auto 0" novalidate>
+        <input class="input" type="password" name="password" autocomplete="current-password" placeholder="Пароль" aria-label="Пароль" autofocus>
+        <div class="field-error" data-login-error hidden></div>
+        <button class="btn btn-primary" type="submit">${icon("shield")} Войти</button>
+      </form>
+    </div>`;
+  const form = root.querySelector("[data-login-form]");
+  const errorBox = root.querySelector("[data-login-error]");
+  if (message) {
+    errorBox.textContent = message;
+    errorBox.hidden = false;
+  }
+  const input = form.querySelector('input[name="password"]');
+  try { input.focus({ preventScroll: true }); } catch { /* ignore */ }
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    errorBox.hidden = true;
+    const password = String(input.value || "");
+    if (!password) {
+      errorBox.textContent = "Введите пароль";
+      errorBox.hidden = false;
+      input.focus();
+      return;
+    }
+    const submit = form.querySelector('button[type="submit"]');
+    submit.disabled = true;
+    try {
+      await api("/auth/login", { method: "POST", body: { password } });
+      window.location.reload();
+    } catch (err) {
+      submit.disabled = false;
+      errorBox.textContent = err.message || "Не удалось войти";
+      errorBox.hidden = false;
+      input.select();
+    }
+  });
 }
 
 /* ---------- sidebar ---------- */
@@ -120,6 +179,11 @@ function setupChrome() {
   checkAll?.addEventListener("click", async () => {
     await runCheckAll(checkAll);
   });
+
+  document.addEventListener("click", (event) => {
+    const target = event.target instanceof Element ? event.target.closest('[data-action="reload-app"]') : null;
+    if (target) window.location.reload();
+  });
 }
 
 /* ---------- polling ---------- */
@@ -127,7 +191,7 @@ function setupChrome() {
 function setupPolling() {
   let busy = false;
   const tick = async () => {
-    if (busy || document.visibilityState !== "visible" || hasOpenModal()) return;
+    if (busy || loginShown || document.visibilityState !== "visible" || hasOpenModal()) return;
     busy = true;
     try {
       const jobs = [refreshStatus(), refreshSubscriptions()];
@@ -151,6 +215,17 @@ function setupPolling() {
 async function boot() {
   setupChrome();
   window.addEventListener("hashchange", renderRoute);
+
+  try {
+    const auth = await api("/auth/status");
+    if (auth?.enabled && !auth.authenticated) {
+      showLogin();
+      return;
+    }
+  } catch (err) {
+    if (err && err.name === "AbortError") return;
+    // The server may be starting up; the regular views will show the connection error.
+  }
 
   if (!window.location.hash) {
     window.history.replaceState(null, "", "#/overview");
@@ -176,5 +251,19 @@ window.addEventListener("unhandledrejection", (event) => {
     toast(reason.message, "error");
   }
 });
+
+window.addEventListener("serialhub-unauthorized", () => {
+  showLogin("Сессия истекла. Войдите снова.");
+});
+
+/* Broken poster images fall back to the placeholder; CSP forbids inline onerror handlers. */
+window.addEventListener(
+  "error",
+  (event) => {
+    const target = event.target;
+    if (target && target.tagName === "IMG") target.remove();
+  },
+  true,
+);
 
 boot();

@@ -13,6 +13,7 @@ import {
   pluralRu,
   posterHtml,
   qualityBadge,
+  safeHttpUrl,
   toast,
 } from "./core.js";
 import { emit, refreshSubscriptions, state } from "./store.js";
@@ -123,7 +124,7 @@ export function openSeriesDetail(seriesId, source = "tmdb") {
         if (!box) return;
         if (sub) {
           box.hidden = false;
-          box.innerHTML = `${icon("check-circle")}<span>В подписках: ${esc(pluralLabel(sub))} · скачано серий: ${sub.covered_episodes}${sub.next_episode?.air_date ? ` · следующая серия ${esc(formatDate(sub.next_episode.air_date, { short: true }))}` : ""}</span>`;
+          box.innerHTML = `${icon("check-circle")}<span>В подписках: ${esc(pluralLabel(sub))} · скачано серий: ${Number(sub.covered_episodes || 0)}${sub.next_episode?.air_date ? ` · следующая серия ${esc(formatDate(sub.next_episode.air_date, { short: true }))}` : ""}</span>`;
         } else {
           box.hidden = true;
           box.innerHTML = "";
@@ -147,10 +148,10 @@ export function openSeriesDetail(seriesId, source = "tmdb") {
         const backdrop = backdropUrl(d.backdrop_path, "w1280");
         const seasons = (d.seasons || []).slice().sort((a, b) => Number(a.season_number) - Number(b.season_number));
         const facts = [];
-        if (d.year) facts.push(`<span class="badge">${d.year}</span>`);
+        if (d.year) facts.push(`<span class="badge">${esc(d.year)}</span>`);
         if (d.status_label) facts.push(`<span class="badge badge-blue">${esc(d.status_label)}</span>`);
-        if (d.number_of_seasons) facts.push(`<span class="badge">${d.number_of_seasons} ${pluralRu(d.number_of_seasons, "сезон", "сезона", "сезонов")}</span>`);
-        if (d.number_of_episodes) facts.push(`<span class="badge">${d.number_of_episodes} ${pluralRu(d.number_of_episodes, "серия", "серии", "серий")}</span>`);
+        if (d.number_of_seasons) facts.push(`<span class="badge">${esc(d.number_of_seasons)} ${pluralRu(d.number_of_seasons, "сезон", "сезона", "сезонов")}</span>`);
+        if (d.number_of_episodes) facts.push(`<span class="badge">${esc(d.number_of_episodes)} ${pluralRu(d.number_of_episodes, "серия", "серии", "серий")}</span>`);
         if (d.vote_average) facts.push(`<span class="badge badge-amber">${icon("star")} ${Number(d.vote_average).toFixed(1)}</span>`);
         (d.genres || []).slice(0, 4).forEach((g) => facts.push(`<span class="badge">${esc(g)}</span>`));
 
@@ -268,6 +269,7 @@ export function openSeriesDetail(seriesId, source = "tmdb") {
           wrap.innerHTML = `${warningsHtml}<div class="detail-releases">${releases
             .map((r) => {
               const downloaded = downloadedIds.has(r.id) || (r.info_hash && downloadedHashes.has(r.info_hash.toLowerCase()));
+              const safeUrl = safeHttpUrl(r.url);
               return `
               <div class="torrent-row" style="padding:13px 14px">
                 <div class="torrent-main">
@@ -279,7 +281,7 @@ export function openSeriesDetail(seriesId, source = "tmdb") {
                     ${r.group ? `<span class="badge">${esc(r.group)}</span>` : ""}
                   </div>
                   <div class="torrent-meta">
-                    <span>${icon("users")} <b class="${seedersClass(r.seeders)}">${r.seeders}</b> сидов</span>
+                    <span>${icon("users")} <b class="${seedersClass(Number(r.seeders || 0))}">${Number(r.seeders || 0)}</b> сидов</span>
                     <span>${icon("drive")} ${esc(r.size || formatBytes(r.size_bytes))}</span>
                     ${r.published_at ? `<span>${icon("calendar")} ${esc(formatDate(r.published_at, { short: true, year: false }))}</span>` : ""}
                   </div>
@@ -288,7 +290,7 @@ export function openSeriesDetail(seriesId, source = "tmdb") {
                   ${downloaded
                     ? `<span class="torrent-downloaded">${icon("check-circle")} Уже скачано</span>`
                     : `<button class="btn btn-primary btn-sm" type="button" data-grab-release="${esc(r.id)}">${icon("download")} Скачать</button>`}
-                  ${r.url ? `<a class="icon-btn" href="${esc(r.url)}" target="_blank" rel="noopener noreferrer" title="Открыть на трекере">${icon("external")}</a>` : ""}
+                  ${safeUrl ? `<a class="icon-btn" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer" title="Открыть на трекере">${icon("external")}</a>` : ""}
                 </div>
               </div>`;
             })

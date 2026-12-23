@@ -1,42 +1,44 @@
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+SeasonNumber = Annotated[int, Field(ge=0, le=100)]
 
 
 class ReleasePayload(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    id: str | None = None
-    source: str = "rutor"
-    source_label: str | None = None
-    title: str
-    url: str | None = None
-    magnet: str | None = None
-    download_url: str | None = None
-    info_hash: str | None = None
-    size_bytes: int | None = None
-    size: str | None = None
-    seeders: int = 0
-    leechers: int = 0
-    published_at: str | None = None
-    quality: str | None = None
-    source_type: str | None = None
-    group: str | None = None
+    id: str | None = Field(default=None, max_length=200)
+    source: str = Field(default="rutor", min_length=1, max_length=50)
+    source_label: str | None = Field(default=None, max_length=200)
+    title: str = Field(min_length=1, max_length=500)
+    url: str | None = Field(default=None, max_length=1000)
+    magnet: str | None = Field(default=None, max_length=4000)
+    download_url: str | None = Field(default=None, max_length=2000)
+    info_hash: str | None = Field(default=None, max_length=64)
+    size_bytes: int | None = Field(default=None, ge=0, le=10**15)
+    size: str | None = Field(default=None, max_length=64)
+    seeders: int = Field(default=0, ge=0, le=10_000_000)
+    leechers: int = Field(default=0, ge=0, le=10_000_000)
+    published_at: str | None = Field(default=None, max_length=64)
+    quality: str | None = Field(default=None, max_length=32)
+    source_type: str | None = Field(default=None, max_length=64)
+    group: str | None = Field(default=None, max_length=200)
 
 
 class SubscribeIn(BaseModel):
     title: str = Field(min_length=1, max_length=300)
-    original_title: str | None = None
-    tmdb_id: int | None = None
-    kinopoisk_id: int | None = None
+    original_title: str | None = Field(default=None, max_length=300)
+    tmdb_id: int | None = Field(default=None, ge=1, le=2_147_483_647)
+    kinopoisk_id: int | None = Field(default=None, ge=1, le=2_147_483_647)
     metadata_source: Literal["tmdb", "kinopoisk"] | None = None
-    year: int | None = None
-    poster_path: str | None = None
-    search_query: str | None = None
-    seasons: list[int] | None = None
-    quality: str = "1080p"
+    year: int | None = Field(default=None, ge=1800, le=2200)
+    poster_path: str | None = Field(default=None, max_length=1000)
+    search_query: str | None = Field(default=None, max_length=300)
+    seasons: list[SeasonNumber] | None = Field(default=None, max_length=100)
+    quality: str = Field(default="1080p", max_length=20)
     min_seeders: int = Field(default=1, ge=0, le=1000)
     monitored: bool = True
     release: ReleasePayload | None = None
@@ -44,35 +46,39 @@ class SubscribeIn(BaseModel):
 
 class SubscriptionPatch(BaseModel):
     monitored: bool | None = None
-    quality: str | None = None
+    quality: str | None = Field(default=None, max_length=20)
     min_seeders: int | None = Field(default=None, ge=0, le=1000)
-    seasons: list[int] | None = None
+    seasons: list[SeasonNumber] | None = Field(default=None, max_length=100)
 
 
 class SettingsIn(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    qbittorrent_url: str | None = None
-    qbittorrent_username: str | None = None
-    qbittorrent_password: str | None = None
-    qbittorrent_api_key: str | None = None
-    qbittorrent_save_path: str | None = None
-    qbittorrent_category: str | None = None
-    qbittorrent_tags: str | None = None
+    qbittorrent_url: str | None = Field(default=None, max_length=2048)
+    qbittorrent_username: str | None = Field(default=None, max_length=256)
+    qbittorrent_password: str | None = Field(default=None, max_length=4096)
+    qbittorrent_api_key: str | None = Field(default=None, max_length=4096)
+    qbittorrent_save_path: str | None = Field(default=None, max_length=2048)
+    qbittorrent_category: str | None = Field(default=None, max_length=256)
+    qbittorrent_tags: str | None = Field(default=None, max_length=1024)
     qbittorrent_verify_ssl: bool | None = None
-    tmdb_api_key: str | None = None
-    kinopoisk_api_key: str | None = None
-    kinopoisk_base_url: str | None = None
+    tmdb_api_key: str | None = Field(default=None, max_length=4096)
+    kinopoisk_api_key: str | None = Field(default=None, max_length=4096)
+    kinopoisk_base_url: str | None = Field(default=None, max_length=2048)
     metadata_provider: Literal["tmdb", "kinopoisk"] | None = None
-    rutor_base_url: str | None = None
-    prowlarr_url: str | None = None
-    prowlarr_api_key: str | None = None
+    rutor_base_url: str | None = Field(default=None, max_length=2048)
+    prowlarr_url: str | None = Field(default=None, max_length=2048)
+    prowlarr_api_key: str | None = Field(default=None, max_length=4096)
     monitor_enabled: bool | None = None
     monitor_interval_minutes: int | None = None
     min_seeders_default: int | None = None
-    clear_fields: list[str] = Field(default_factory=list)
+    clear_fields: list[str] = Field(default_factory=list, max_length=32)
 
 
 class TestConnectionIn(BaseModel):
     service: Literal["qbittorrent", "tmdb", "kinopoisk", "prowlarr", "rutor"]
-    overrides: dict[str, Any] = Field(default_factory=dict)
+    overrides: dict[str, Any] = Field(default_factory=dict, max_length=20)
+
+
+class LoginIn(BaseModel):
+    password: str = Field(min_length=1, max_length=1024)

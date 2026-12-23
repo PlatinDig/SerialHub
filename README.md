@@ -38,15 +38,21 @@ docker run -d --name serialhub --restart unless-stopped \
   -e QBITTORRENT_URL=http://host.docker.internal:8080 \
   -e TMDB_API_KEY= \
   -e KINOPOISK_API_KEY= \
+  -e SERIALHUB_PASSWORD= \
   platondig/serialhub:latest
 ```
 
-Теги образа: `1.2.0`, `latest`. Обновление: `docker compose pull && docker compose up -d`
+Теги образа: `1.2.1`, `latest`. Обновление: `docker compose pull && docker compose up -d`
 (или `docker pull platondig/serialhub:latest` и пересоздать контейнер).
 
 Откройте <http://localhost:8088>. База данных хранится в `./data/serialhub.db`.
 Остальные настройки (qBittorrent, TMDB или Кинопоиск, источники раздач, мониторинг) удобно задать
 в разделе **Настройки** веб-интерфейса.
+
+> **Права на каталог данных.** Начиная с 1.2.1 контейнер работает от непривилегированного
+> пользователя `serialhub` (uid 1000). Если папка `./data` уже создана другим владельцем
+> (например, после обновления с 1.2.0 или при запуске на Linux), выдайте ей права:
+> `sudo chown -R 1000:1000 ./data`. На Docker Desktop для macOS/Windows это обычно не требуется.
 
 Если `QBITTORRENT_URL` в `.env` не задан (или пуст), compose использует
 `http://host.docker.internal:8080` — это подходит, если qBittorrent запущен на том же
@@ -215,6 +221,10 @@ RuTracker не поддерживается как встроенный исто
 | `DATABASE_PATH` | `./data/serialhub.db` | Файл SQLite (в Docker `/data/serialhub.db`) |
 | `SCHEDULER_ENABLED` | `true` | Запускать фоновый планировщик |
 | `SERIALHUB_PORT` | `8088` | Внешний порт в `docker-compose.yml` |
+| `SERIALHUB_PASSWORD` | — | Пароль для входа в веб-интерфейс (пусто — вход не требуется) |
+| `SERIALHUB_ALLOWED_HOSTS` | — | Доп. разрешённые `Host` через запятую (для домена за reverse-proxy) |
+| `SERIALHUB_COOKIE_SECURE` | `false` | Всегда ставить cookie сессии флаг `Secure` (при HTTPS включается само) |
+| `FORWARDED_ALLOW_IPS` | `127.0.0.1` | Кому доверять заголовки `X-Forwarded-*` (адрес reverse-proxy) |
 | `QBITTORRENT_URL` | `http://localhost:8080` (локально) / `http://host.docker.internal:8080` (compose) | Адрес WebUI qBittorrent |
 | `QBITTORRENT_API_KEY` | — | API-ключ qBittorrent 5.2+ (приоритетнее логина/пароля) |
 | `QBITTORRENT_USERNAME` / `QBITTORRENT_PASSWORD` | `admin` / — | Учётные данные WebUI qBittorrent (запасной вход) |
@@ -240,7 +250,10 @@ RuTracker не поддерживается как встроенный исто
 
 | Метод и путь | Назначение |
 | --- | --- |
-| `GET /api/health` | Проверка живости |
+| `GET /api/health` | Проверка живости (доступна без входа) |
+| `GET /api/auth/status` | Включён ли вход по паролю и авторизован ли текущий клиент |
+| `POST /api/auth/login` | Вход по паролю (`{"password": "..."}`), устанавливает HttpOnly cookie сессии |
+| `POST /api/auth/logout` | Выход, сбрасывает cookie сессии |
 | `GET /api/status` | Состояние qBittorrent/TMDB/Кинопоиска/источников/мониторинга |
 | `GET /api/settings`, `PUT /api/settings` | Чтение и сохранение настроек (секреты замаскированы) |
 | `POST /api/settings/test` | Проверка подключения сервиса (с учётом несохранённых overrides) |
@@ -258,6 +271,34 @@ RuTracker не поддерживается как встроенный исто
 
 Удаление подписки не удаляет торренты из qBittorrent и записи журнала — только
 подписку и связанные с ней загрузки в базе.
+
+## Безопасность
+
+- **Вход по паролю (опционально).** Задайте `SERIALHUB_PASSWORD` в окружении — и
+  веб-интерфейс и все `/api/*`, кроме `/api/health` и `/api/auth/*`, потребуют вход.
+  Сессия хранится в HttpOnly-cookie (`SameSite=Strict`, при HTTPS — `Secure`),
+  пароль сравнивается за постоянное время, после 8 неудачных попыток за 10 минут
+  IP временно блокируется. Сессии живут в памяти процесса (после перезапуска нужно
+  войти заново). Без пароля приложение открыто, как и раньше.
+- **Защита от CSRF.** Изменяющие запросы (`POST`/`PUT`/`PATCH`/`DELETE`) с чужим
+  `Origin` или `Sec-Fetch-Site: cross-site` отклоняются с `403`.
+- **Заголовки безопасности.** Включены строгий `Content-Security-Policy` (скрипты
+  только с этого же origin, без inline-обработчиков), `X-Frame-Options: DENY`,
+  `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Permissions-Policy`,
+  `Cross-Origin-Opener-Policy` и HSTS при HTTPS.
+- **Ограничение частоты запросов.** Дорогие операции (поиск раздач, проверка
+  подключений, `check-all`, создание подписок, вход) ограничены по IP и отвечают
+  `429` с `Retry-After` при превышении.
+- **Валидация данных.** URL настроек и ссылки раздач/постеров допускают только
+  `http(s)`, без логина/пароля и управляющих символов; тела запросов ограничены
+  1 МиБ; поля схем ограничены по длине; секреты маскируются в API.
+- **Docker.** Контейнер запускается от непривилегированного пользователя
+  `serialhub` (uid 1000; каталогу `./data` нужны права этого пользователя — см.
+  «Быстрый старт»); `X-Forwarded-*` по умолчанию принимаются только от
+  `127.0.0.1` (для reverse-proxy задайте `FORWARDED_ALLOW_IPS` и
+  `SERIALHUB_ALLOWED_HOSTS`). В `docker-compose.yml` включён `no-new-privileges`.
+- Для доступа из интернета ставьте СериалХаб за reverse-proxy с HTTPS (Caddy,
+  Traefik, Nginx) и задайте `SERIALHUB_PASSWORD` и `SERIALHUB_ALLOWED_HOSTS`.
 
 ## Тесты
 
@@ -286,7 +327,8 @@ RuTracker не поддерживается как встроенный исто
 - **Кинопоиск** работает через сторонний API `api.poiskkino.dev` (Kinopoisk Dev),
   а не через официальный API Кинопоиска; нужен токен и учитываются лимиты тарифа
   (на бесплатном тарифе — только первые 10 страниц каталога).
-- Встроенной авторизации в веб-интерфейсе нет: не выставляйте порт в интернет без
-  reverse-proxy с аутентификацией (Basic Auth, VPN и т. п.).
+- Встроенный вход по паролю включается переменной `SERIALHUB_PASSWORD`. Если она не
+  задана, веб-интерфейс открыт — не выставляйте порт в интернет без пароля и
+  reverse-proxy с HTTPS (либо Basic Auth/VPN).
 - Приложение не скачивает и не раздаёт контент само — оно только передаёт magnet-
   или `.torrent`-ссылки в ваш qBittorrent и следит за покрытием серий.

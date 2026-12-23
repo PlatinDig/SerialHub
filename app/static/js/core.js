@@ -114,7 +114,7 @@ export async function api(path, { method = "GET", body, query, signal } = {}) {
     const qs = params.toString();
     if (qs) url += `?${qs}`;
   }
-  const options = { method, signal, headers: { Accept: "application/json" } };
+  const options = { method, signal, credentials: "same-origin", headers: { Accept: "application/json" } };
   if (body !== undefined) {
     options.headers["Content-Type"] = "application/json";
     options.body = JSON.stringify(body);
@@ -136,6 +136,9 @@ export async function api(path, { method = "GET", body, query, signal } = {}) {
     }
   }
   if (!response.ok) {
+    if (response.status === 401 && path !== "/auth/login") {
+      window.dispatchEvent(new CustomEvent("serialhub-unauthorized"));
+    }
     throw new ApiError(extractDetail(data, response.status), response.status, data);
   }
   return data;
@@ -260,17 +263,42 @@ export function describeAirDate(dateStr) {
 /* ---------- media / labels ---------- */
 
 const TMDB_IMG = "https://image.tmdb.org/t/p";
+const UNSAFE_URL_CHARS = /[\u0000-\u001f\u007f\s"'()\\<>]/;
+
+/** Return a normalized http(s) URL or null. Rejects javascript:, data:, quotes,
+ *  parentheses, whitespace and control characters so the value is safe both in
+ *  href/src attributes and inside CSS url('...'). */
+export function safeHttpUrl(value, { allowRelative = false } = {}) {
+  const raw = String(value ?? "").trim();
+  if (!raw || raw.length > 4096 || UNSAFE_URL_CHARS.test(raw)) return null;
+  try {
+    const parsed = new URL(raw, window.location.origin);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (allowRelative && raw.startsWith("/") && !raw.startsWith("//")) {
+      return parsed.pathname + parsed.search;
+    }
+    if (!/^https?:\/\//i.test(raw)) return null;
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
+function mediaUrl(path, size) {
+  if (!path) return null;
+  const raw = String(path).trim();
+  if (/^https?:\/\//i.test(raw)) return safeHttpUrl(raw);
+  const relative = safeHttpUrl(raw, { allowRelative: true });
+  if (!relative || !relative.startsWith("/")) return null;
+  return `${TMDB_IMG}/${size}${relative}`;
+}
 
 export function posterUrl(path, size = "w342") {
-  if (!path) return null;
-  if (path.startsWith("http")) return path;
-  return `${TMDB_IMG}/${size}${path}`;
+  return mediaUrl(path, size);
 }
 
 export function backdropUrl(path, size = "w1280") {
-  if (!path) return null;
-  if (path.startsWith("http")) return path;
-  return `${TMDB_IMG}/${size}${path}`;
+  return mediaUrl(path, size);
 }
 
 export const QUALITY_LABELS = {
@@ -293,7 +321,7 @@ export function posterBlock(posterPath, title, { size = "w342", showShade = true
   const url = posterUrl(posterPath, size);
   const fallback = `<div class="poster-fallback">${icon("film")}<span>${esc(title || "Без постера")}</span></div>`;
   if (!url) return fallback;
-  return `<img src="${esc(url)}" alt="Постер «${esc(title)}»" loading="lazy" onerror="this.remove()">${fallback}${showShade ? '<div class="poster-shade"></div>' : ""}`;
+  return `<img src="${esc(url)}" alt="Постер «${esc(title)}»" loading="lazy">${fallback}${showShade ? '<div class="poster-shade"></div>' : ""}`;
 }
 
 /* The fallback must sit behind the image; this variant is used where a broken image should reveal the placeholder. */
@@ -302,7 +330,7 @@ export function posterHtml(posterPath, title) {
   if (!url) {
     return `<div class="poster-fallback">${icon("film")}<span>${esc(title || "Без постера")}</span></div>`;
   }
-  return `<div class="poster-fallback">${icon("film")}<span>${esc(title || "Без постера")}</span></div><img src="${esc(url)}" alt="" loading="lazy" onerror="this.remove()">`;
+  return `<div class="poster-fallback">${icon("film")}<span>${esc(title || "Без постера")}</span></div><img src="${esc(url)}" alt="" loading="lazy">`;
 }
 
 export function parsedSummary(parsed) {

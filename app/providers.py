@@ -21,6 +21,7 @@ from .release_parser import (
     detect_source_type,
     parse_release,
 )
+from .security import is_http_url
 from .settings import SettingsService
 
 logger = logging.getLogger("serialhub.providers")
@@ -225,10 +226,12 @@ def release_from_public(payload: dict[str, Any]) -> Release:
     source = str(payload.get("source") or "rutor").strip()[:32] or "rutor"
     magnet = payload.get("magnet")
     download_url = payload.get("download_url")
-    if magnet and not str(magnet).lower().startswith("magnet:"):
-        magnet = None
-    if download_url and not str(download_url).lower().startswith(("http://", "https://")):
-        download_url = None
+    if magnet:
+        magnet = str(magnet).strip()
+        if not magnet.lower().startswith("magnet:") or any(ord(ch) < 32 for ch in magnet):
+            magnet = None
+    if download_url:
+        download_url = is_http_url(str(download_url), max_length=2000)
     if not magnet and not download_url:
         raise ValueError("У раздачи нет magnet-ссылки или URL для скачивания")
     if magnet:
@@ -252,22 +255,36 @@ def release_from_public(payload: dict[str, Any]) -> Release:
         size_bytes = int(size_bytes) if size_bytes is not None else parse_size_to_bytes(payload.get("size"))
     except (TypeError, ValueError):
         size_bytes = None
+    if size_bytes is not None and size_bytes < 0:
+        size_bytes = None
+    try:
+        seeders = max(0, int(payload.get("seeders") or 0))
+    except (TypeError, ValueError):
+        seeders = 0
+    try:
+        leechers = max(0, int(payload.get("leechers") or 0))
+    except (TypeError, ValueError):
+        leechers = 0
+    published_at = payload.get("published_at")
+    published_at = str(published_at).strip()[:64] if published_at else None
+    source_type = str(payload.get("source_type") or detect_source_type(title) or "")[:64] or None
+    group = str(payload.get("group") or detect_group(title) or "")[:200] or None
     return Release(
         id=release_id[:200],
         source=source,
         source_label=str(payload.get("source_label") or source)[:80],
         title=title[:500],
-        url=str(payload.get("url") or "")[:1000] or None,
+        url=is_http_url(payload.get("url"), max_length=1000),
         magnet=str(magnet)[:4000] if magnet else None,
         download_url=str(download_url)[:2000] if download_url else None,
         info_hash=info_hash,
         size_bytes=size_bytes,
-        seeders=max(0, int(payload.get("seeders") or 0)),
-        leechers=max(0, int(payload.get("leechers") or 0)),
-        published_at=payload.get("published_at"),
+        seeders=seeders,
+        leechers=leechers,
+        published_at=published_at,
         quality=quality,
-        source_type=payload.get("source_type") or detect_source_type(title),
-        group=payload.get("group") or detect_group(title),
+        source_type=source_type,
+        group=group,
         parsed=parsed,
     )
 
@@ -298,7 +315,7 @@ def parse_rutor_html(html: str, base_url: str) -> list[Release]:
         if topic_id in seen:
             continue
         seen.add(topic_id)
-        title = title_link.get_text(" ", strip=True)
+        title = title_link.get_text(" ", strip=True)[:500]
         if not title:
             continue
 
@@ -306,9 +323,16 @@ def parse_rutor_html(html: str, base_url: str) -> list[Release]:
         magnet = str(magnet_link.get("href")).strip() if magnet_link else None
         if magnet:
             magnet = magnet.replace("&amp;", "&")
-            magnet = magnet_with_title(magnet, title)
+            if any(ord(ch) < 32 for ch in magnet):
+                magnet = None
+            else:
+                magnet = magnet_with_title(magnet[:4000], title)
         download_link = row.select_one('a[href*="/download/"]')
-        download_url = urljoin(base, str(download_link.get("href"))) if download_link and download_link.get("href") else None
+        download_url = (
+            is_http_url(urljoin(base, str(download_link.get("href"))), max_length=2000)
+            if download_link and download_link.get("href")
+            else None
+        )
 
         size_text = cells[-2].get_text(" ", strip=True)
         seeders_el = cells[-1].select_one("span.green")
@@ -323,7 +347,7 @@ def parse_rutor_html(html: str, base_url: str) -> list[Release]:
                 source="rutor",
                 source_label="Rutor",
                 title=title,
-                url=urljoin(base, href),
+                url=is_http_url(urljoin(base, href), max_length=1000),
                 magnet=magnet,
                 download_url=download_url,
                 info_hash=extract_info_hash(magnet),
@@ -399,37 +423,30 @@ def parse_prowlarr_results(items: Any) -> list[Release]:
         protocol = str(item.get("protocol") or "torrent").lower()
         if protocol != "torrent":
             continue
-        title = str(item.get("title") or "").strip()
+        title = str(item.get("title") or "").strip()[:500]
         if not title:
             continue
         info_hash = str(item.get("infoHash") or "").strip().lower() or None
         raw_magnet = str(item.get("magnetUrl") or "").strip()
         raw_guid = str(item.get("guid") or "").strip()
         raw_download = str(item.get("downloadUrl") or "").strip()
-        if raw_magnet.lower().startswith("magnet:"):
-            magnet = raw_magnet
-        elif raw_guid.lower().startswith("magnet:"):
-            magnet = raw_guid
-        else:
-            magnet = None
+        magnet = None
+        for candidate in (raw_magnet, raw_guid):
+            if candidate.lower().startswith("magnet:") and not any(ord(ch) < 32 for ch in candidate):
+                magnet = candidate[:4000]
+                break
         if not info_hash:
             info_hash = extract_info_hash(magnet)
         if not magnet and info_hash:
             magnet = f"magnet:?xt=urn:btih:{info_hash}&dn={quote(title)}"
         elif magnet:
             magnet = magnet_with_title(magnet, title)
-        download_url = None
-        if raw_download.lower().startswith(("http://", "https://")):
-            download_url = raw_download
-        elif raw_magnet.lower().startswith(("http://", "https://")):
-            download_url = raw_magnet
-        if not magnet and not download_url and raw_guid.lower().startswith(("http://", "https://")):
-            download_url = raw_guid
+        download_url = is_http_url(raw_download, max_length=2000) or is_http_url(raw_magnet, max_length=2000)
+        if not magnet and not download_url:
+            download_url = is_http_url(raw_guid, max_length=2000)
         if not magnet and not download_url:
             continue
-        info_url = str(item.get("infoUrl") or raw_guid or "").strip()
-        if not info_url.lower().startswith(("http://", "https://")):
-            info_url = ""
+        info_url = is_http_url(item.get("infoUrl"), max_length=1000) or is_http_url(raw_guid, max_length=1000) or ""
         indexer = str(item.get("indexer") or "Prowlarr").strip()
         indexer_id = item.get("indexerId")
         if info_hash:

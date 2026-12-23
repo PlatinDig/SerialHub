@@ -117,6 +117,12 @@ function asideHtml(status) {
       </div>
       ${qbit.error ? `<div class="sub-error" style="margin-top:12px">${icon("alert-circle")}<span>${esc(qbit.error)}</span></div>` : ""}
     </section>
+    ${status?.auth?.enabled ? `
+    <section class="panel">
+      <div class="panel-head"><h2 class="panel-title">Доступ</h2></div>
+      <p class="muted" style="margin:0 0 12px;font-size:13px">Вход по паролю включён (переменная окружения <code>SERIALHUB_PASSWORD</code>).</p>
+      <button class="btn btn-ghost btn-sm" type="button" data-logout>${icon("key")} Выйти</button>
+    </section>` : ""}
     <section class="panel">
       <div class="panel-head"><h2 class="panel-title">Как это работает</h2></div>
       <div class="aside-list">
@@ -353,6 +359,16 @@ async function renderSettings(root) {
     }
   };
   hydrateAside();
+
+  aside.addEventListener("click", async (event) => {
+    if (!event.target.closest("[data-logout]")) return;
+    try {
+      await api("/auth/logout", { method: "POST" });
+    } catch {
+      /* reload will show the login screen anyway */
+    }
+    window.location.reload();
+  });
 
   savedSnapshot = JSON.stringify(collect());
   updateDirty();

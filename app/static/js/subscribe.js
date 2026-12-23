@@ -130,7 +130,8 @@ export async function openSubscribeModal(opts = {}) {
       ${seasonsAvailable
         .map((n) => {
           const info = (series.seasons || []).find((s) => Number(s.season_number) === n);
-          const count = info?.episode_count ? `<small>${info.episode_count} ${pluralRu(info.episode_count, "серия", "серии", "серий")}</small>` : "";
+          const episodes = Number(info?.episode_count || 0);
+          const count = episodes ? `<small>${episodes} ${pluralRu(episodes, "серия", "серии", "серий")}</small>` : "";
           return `<button type="button" class="season-chip ${selectedSeasons.has(n) ? "active" : ""}" data-season="${n}" aria-pressed="${selectedSeasons.has(n)}">Сезон ${n} ${count}</button>`;
         })
         .join("")}
@@ -153,7 +154,7 @@ export async function openSubscribeModal(opts = {}) {
     : "";
 
   const seriesLine = hasSeries
-    ? `${esc(title)}${series.year ? ` · ${series.year}` : ""}${seasonsAvailable.length ? ` · ${seasonsAvailable.length} ${pluralRu(seasonsAvailable.length, "сезон", "сезона", "сезонов")}` : ""}`
+    ? `${esc(title)}${series.year ? ` · ${esc(series.year)}` : ""}${seasonsAvailable.length ? ` · ${seasonsAvailable.length} ${pluralRu(seasonsAvailable.length, "сезон", "сезона", "сезонов")}` : ""}`
     : `«${esc(manualTitle || "Сериал")}»`;
 
   const submitLabel = release ? "Скачать и подписаться" : "Создать подписку";

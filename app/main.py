@@ -40,7 +40,18 @@ from .release_parser import (
 )
 from .kinopoisk import KinopoiskClient, KinopoiskError
 from .scheduler import scheduler_loop
-from .schemas import SettingsIn, SubscribeIn, SubscriptionPatch, TestConnectionIn
+from .schemas import LoginIn, ReleasePayload, SettingsIn, SubscribeIn, SubscriptionPatch, TestConnectionIn
+from .security import (
+    CONTENT_SECURITY_POLICY,
+    MAX_BODY_BYTES,
+    SAFE_METHODS,
+    SESSION_COOKIE,
+    AuthManager,
+    RateLimiter,
+    host_allowed,
+    origin_allowed,
+    validate_http_url,
+)
 from .settings import SettingsError, SettingsService
 from .tmdb import TMDBClient, TMDBError
 
@@ -258,6 +269,8 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
     tmdb = TMDBClient(settings)
     kinopoisk = KinopoiskClient(settings)
     monitor = MonitorService(db, settings, providers, tmdb, kinopoisk)
+    auth = AuthManager(env.auth_password)
+    limiter = RateLimiter()
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
@@ -289,17 +302,121 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
     application.state.tmdb = tmdb
     application.state.kinopoisk = kinopoisk
     application.state.monitor = monitor
+    application.state.auth = auth
+    application.state.limiter = limiter
+
+    _DOCS_PATHS = {"/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect"}
+
+    def _client_ip(request: Request) -> str:
+        return request.client.host if request.client else "unknown"
+
+    def _rate_limit(request: Request, scope: str, limit: int, window: float = 60.0) -> None:
+        allowed, retry_after = limiter.check(f"{scope}:{_client_ip(request)}", limit, window)
+        if not allowed:
+            raise HTTPException(
+                status_code=429,
+                detail="Слишком много запросов. Попробуйте немного позже.",
+                headers={"Retry-After": str(retry_after)},
+            )
 
     @application.middleware("http")
     async def security_headers(request: Request, call_next):
+        path = request.url.path
+        if env.allowed_hosts and not host_allowed(request.headers.get("host"), env.allowed_hosts):
+            return JSONResponse(status_code=400, content={"detail": "Недопустимый заголовок Host"})
+
+        content_length = request.headers.get("content-length")
+        if content_length:
+            try:
+                if int(content_length) > MAX_BODY_BYTES:
+                    return JSONResponse(status_code=413, content={"detail": "Слишком большой запрос"})
+            except ValueError:
+                return JSONResponse(status_code=400, content={"detail": "Некорректный Content-Length"})
+
+        if request.method.upper() not in SAFE_METHODS:
+            origin = request.headers.get("origin")
+            if origin is not None:
+                if not origin_allowed(origin, request.headers.get("host")):
+                    return JSONResponse(status_code=403, content={"detail": "Запрос с недопустимого источника отклонён"})
+            else:
+                fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+                if fetch_site and fetch_site not in {"same-origin", "none"}:
+                    return JSONResponse(status_code=403, content={"detail": "Кросс-сайтовый запрос отклонён"})
+
+        if path.startswith("/api/"):
+            public_api = path in {"/api/health", "/api/auth/status", "/api/auth/login", "/api/auth/logout"}
+            if not public_api and auth.enabled:
+                if not auth.is_authenticated(request.cookies.get(SESSION_COOKIE)):
+                    return JSONResponse(status_code=401, content={"detail": "Требуется вход в СериалХаб"})
+
         response = await call_next(request)
-        response.headers.setdefault("X-Content-Type-Options", "nosniff")
-        response.headers.setdefault("Referrer-Policy", "same-origin")
-        if request.url.path.startswith("/api/"):
-            response.headers.setdefault("Cache-Control", "no-store")
+        headers = response.headers
+        headers.setdefault("X-Content-Type-Options", "nosniff")
+        headers.setdefault("Referrer-Policy", "same-origin")
+        headers.setdefault("X-Frame-Options", "DENY")
+        headers.setdefault(
+            "Permissions-Policy",
+            "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()",
+        )
+        headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+        if path not in _DOCS_PATHS and not path.startswith("/docs/"):
+            headers.setdefault("Content-Security-Policy", CONTENT_SECURITY_POLICY)
+        if path.startswith("/api/"):
+            headers.setdefault("Cache-Control", "no-store")
+        if env.cookie_secure or request.url.scheme == "https":
+            headers.setdefault("Strict-Transport-Security", "max-age=15552000")
         return response
 
     api = APIRouter(prefix="/api")
+
+    # ------------------------------------------------------------------
+    # Authentication (optional single-password login via SERIALHUB_PASSWORD)
+    # ------------------------------------------------------------------
+
+    @api.get("/auth/status")
+    async def auth_status(request: Request) -> dict[str, Any]:
+        token = request.cookies.get(SESSION_COOKIE)
+        return {
+            "enabled": auth.enabled,
+            "authenticated": (not auth.enabled) or auth.is_authenticated(token),
+        }
+
+    @api.post("/auth/login")
+    async def auth_login(body: LoginIn, request: Request) -> JSONResponse:
+        if not auth.enabled:
+            return JSONResponse({"ok": True, "enabled": False})
+        _rate_limit(request, "auth-login", 30, 60.0)
+        ip = _client_ip(request)
+        retry_after = auth.retry_after(ip)
+        if retry_after:
+            raise HTTPException(
+                status_code=429,
+                detail="Слишком много неудачных попыток входа. Попробуйте позже.",
+                headers={"Retry-After": str(retry_after)},
+            )
+        if not auth.verify_password(body.password):
+            auth.register_failure(ip)
+            raise HTTPException(status_code=401, detail="Неверный пароль")
+        auth.clear_failures(ip)
+        token = auth.create_session()
+        response = JSONResponse({"ok": True, "enabled": True})
+        response.set_cookie(
+            SESSION_COOKIE,
+            token,
+            max_age=auth.session_ttl,
+            httponly=True,
+            samesite="strict",
+            secure=env.cookie_secure or request.url.scheme == "https",
+            path="/",
+        )
+        return response
+
+    @api.post("/auth/logout")
+    async def auth_logout(request: Request) -> JSONResponse:
+        auth.destroy(request.cookies.get(SESSION_COOKIE))
+        response = JSONResponse({"ok": True})
+        response.delete_cookie(SESSION_COOKIE, path="/")
+        return response
 
     # ------------------------------------------------------------------
     # Health / status
@@ -331,6 +448,7 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
                 "enabled": bool(eff.get("monitor_enabled")),
                 "interval_minutes": int(eff.get("monitor_interval_minutes") or 30),
             },
+            "auth": {"enabled": auth.enabled},
             "scheduler_enabled": run_scheduler,
         }
 
@@ -343,7 +461,8 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
         return {"values": settings.public()}
 
     @api.put("/settings")
-    async def put_settings(body: SettingsIn) -> dict[str, Any]:
+    async def put_settings(body: SettingsIn, request: Request) -> dict[str, Any]:
+        _rate_limit(request, "settings-put", 60, 60.0)
         patch = body.model_dump(exclude_unset=True)
         clear_fields = patch.pop("clear_fields", []) or []
         try:
@@ -353,9 +472,51 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
         monitor.invalidate_qbit_status()
         return {"values": updated}
 
+    TEST_OVERRIDE_FIELDS = {
+        "qbittorrent": {
+            "qbittorrent_url",
+            "qbittorrent_username",
+            "qbittorrent_password",
+            "qbittorrent_api_key",
+            "qbittorrent_verify_ssl",
+        },
+        "tmdb": {"tmdb_api_key"},
+        "kinopoisk": {"kinopoisk_api_key", "kinopoisk_base_url"},
+        "rutor": {"rutor_base_url"},
+        "prowlarr": {"prowlarr_url", "prowlarr_api_key"},
+    }
+    TEST_OVERRIDE_URLS = {"qbittorrent_url", "kinopoisk_base_url", "rutor_base_url", "prowlarr_url"}
+
+    def _clean_test_overrides(service: str, raw: dict[str, Any]) -> dict[str, Any]:
+        allowed = TEST_OVERRIDE_FIELDS.get(service, set())
+        clean: dict[str, Any] = {}
+        for key, value in (raw or {}).items():
+            if key not in allowed:
+                raise HTTPException(status_code=422, detail=f"Недопустимый параметр проверки: {key}")
+            if value is None:
+                continue
+            if key == "qbittorrent_verify_ssl":
+                if not isinstance(value, bool):
+                    raise HTTPException(status_code=422, detail="Параметр qbittorrent_verify_ssl должен быть true или false")
+                clean[key] = value
+                continue
+            if not isinstance(value, str):
+                raise HTTPException(status_code=422, detail=f"Параметр «{key}» должен быть строкой")
+            text = value.strip()
+            if len(text) > 4096:
+                raise HTTPException(status_code=422, detail=f"Слишком длинное значение параметра «{key}»")
+            if key in TEST_OVERRIDE_URLS and text:
+                try:
+                    text = validate_http_url(text)
+                except ValueError as exc:
+                    raise HTTPException(status_code=422, detail=f"Параметр «{key}»: {exc}") from exc
+            clean[key] = text
+        return clean
+
     @api.post("/settings/test")
-    async def test_settings(body: TestConnectionIn) -> dict[str, Any]:
-        overrides = body.overrides or {}
+    async def test_settings(body: TestConnectionIn, request: Request) -> dict[str, Any]:
+        _rate_limit(request, "settings-test", 30, 60.0)
+        overrides = _clean_test_overrides(body.service, body.overrides or {})
         if body.service == "qbittorrent":
             client: QBittorrentClient | None = None
             try:
@@ -491,11 +652,13 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
 
     @api.get("/series/search")
     async def series_search(
+        request: Request,
         q: str | None = Query(default=None, max_length=200),
         page: int = Query(default=1, ge=1, le=500),
         sort: str = Query(default="popular"),
         source: str | None = Query(default=None),
     ) -> dict[str, Any]:
+        _rate_limit(request, "series-search", 120, 60.0)
         key, client = _metadata_client(source)
         try:
             data = await client.browse(q, page=page, sort=sort)
@@ -506,8 +669,10 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
     @api.get("/series/{series_id}")
     async def series_detail(
         series_id: int,
+        request: Request,
         source: str | None = Query(default=None),
     ) -> dict[str, Any]:
+        _rate_limit(request, "series-detail", 120, 60.0)
         key, client = _metadata_client(source)
         try:
             details = await client.get_series(series_id)
@@ -525,8 +690,10 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
     @api.get("/series/{series_id}/releases")
     async def series_releases(
         series_id: int,
+        request: Request,
         source: str | None = Query(default=None),
     ) -> dict[str, Any]:
+        _rate_limit(request, "series-releases", 30, 60.0)
         key, client = _metadata_client(source)
         try:
             details = await client.get_series(series_id)
@@ -561,11 +728,13 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
 
     @api.get("/torrents/search")
     async def torrents_search(
+        request: Request,
         q: str = Query(min_length=1, max_length=200),
         season: int | None = Query(default=None, ge=0, le=100),
         quality: str | None = Query(default=None),
         min_seeders: int = Query(default=0, ge=0, le=10000),
     ) -> dict[str, Any]:
+        _rate_limit(request, "torrents-search", 30, 60.0)
         query = q.strip()
         if not query:
             raise HTTPException(status_code=422, detail="Пустой поисковый запрос")
@@ -597,7 +766,8 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
         }
 
     @api.post("/subscriptions")
-    async def create_subscription(body: SubscribeIn) -> JSONResponse:
+    async def create_subscription(body: SubscribeIn, request: Request) -> JSONResponse:
+        _rate_limit(request, "subscriptions-create", 30, 60.0)
         release: Release | None = None
         if body.release is not None:
             try:
@@ -669,7 +839,8 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
         return JSONResponse(status_code=201 if created else 200, content=content)
 
     @api.post("/subscriptions/check-all")
-    async def check_all() -> dict[str, Any]:
+    async def check_all(request: Request) -> dict[str, Any]:
+        _rate_limit(request, "subscriptions-check-all", 10, 60.0)
         summaries = await monitor.run_cycle(force=True)
         await monitor.sync_downloads(force=True)
         return {
@@ -685,7 +856,8 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
         return {"subscription": _serialize_sub(sub)}
 
     @api.patch("/subscriptions/{sub_id}")
-    async def patch_subscription(sub_id: int, body: SubscriptionPatch) -> dict[str, Any]:
+    async def patch_subscription(sub_id: int, body: SubscriptionPatch, request: Request) -> dict[str, Any]:
+        _rate_limit(request, "subscriptions-patch", 60, 60.0)
         fields: dict[str, Any] = {}
         if body.monitored is not None:
             fields["monitored"] = body.monitored
@@ -703,7 +875,8 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
         return {"subscription": _serialize_sub(sub)}
 
     @api.delete("/subscriptions/{sub_id}")
-    async def delete_subscription(sub_id: int) -> dict[str, Any]:
+    async def delete_subscription(sub_id: int, request: Request) -> dict[str, Any]:
+        _rate_limit(request, "subscriptions-delete", 60, 60.0)
         async with monitor.lock:
             sub = db.get_subscription(sub_id)
             if not sub:
@@ -717,7 +890,8 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
         return {"ok": True}
 
     @api.post("/subscriptions/{sub_id}/check")
-    async def check_subscription(sub_id: int) -> dict[str, Any]:
+    async def check_subscription(sub_id: int, request: Request) -> dict[str, Any]:
+        _rate_limit(request, "subscriptions-check", 30, 60.0)
         try:
             summary = await monitor.check_subscription(sub_id, manual=True)
         except SubscriptionNotFoundError as exc:
@@ -730,9 +904,10 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
         }
 
     @api.post("/subscriptions/{sub_id}/grab")
-    async def grab_for_subscription(sub_id: int, body: dict[str, Any]) -> dict[str, Any]:
+    async def grab_for_subscription(sub_id: int, body: ReleasePayload, request: Request) -> dict[str, Any]:
+        _rate_limit(request, "subscriptions-grab", 60, 60.0)
         try:
-            release = release_from_public(body)
+            release = release_from_public(body.model_dump())
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         try:

@@ -110,8 +110,8 @@ function subCardHtml(sub) {
 
   const metaSource = sub.metadata_source === "kinopoisk" || (!sub.metadata_source && sub.kinopoisk_id && !sub.tmdb_id) ? "kinopoisk" : "tmdb";
   const metaId = metaSource === "kinopoisk"
-    ? (sub.kinopoisk_id ? `Кинопоиск #${sub.kinopoisk_id}` : null)
-    : (sub.tmdb_id ? `TMDB #${sub.tmdb_id}` : null);
+    ? (sub.kinopoisk_id ? `Кинопоиск #${esc(sub.kinopoisk_id)}` : null)
+    : (sub.tmdb_id ? `TMDB #${esc(sub.tmdb_id)}` : null);
   const progressLabel = aired > 0
     ? `Покрыто <strong>${covered}</strong> из <strong>${aired}</strong> ${pluralRu(aired, "вышедшей серии", "вышедших серий", "вышедших серий")}`
     : `Скачано серий: <strong>${covered}</strong>${metaId ? " · данные о сериях появятся после проверки источника метаданных" : ""}`;
@@ -124,16 +124,16 @@ function subCardHtml(sub) {
           <div class="sub-title-wrap">
             <h2 class="sub-title">${esc(sub.title)}</h2>
             <div class="sub-sub">
-              ${sub.year ? `<span>${sub.year}</span>` : ""}
+              ${sub.year ? `<span>${esc(sub.year)}</span>` : ""}
               ${metaId ? `<span>· ${esc(metaId)}</span>` : `<span>· ручной поиск: «${esc(sub.search_query)}»</span>`}
               <span>· добавлен ${esc(formatDate(sub.created_at, { short: true }))}</span>
             </div>
           </div>
           <div class="sub-actions">
-            <button class="btn btn-sm btn-soft" type="button" data-action="check" data-id="${sub.id}" title="Проверить новые серии сейчас">${icon("refresh")} Проверить</button>
-            <button class="btn btn-sm" type="button" data-action="edit" data-id="${sub.id}" title="Изменить сезоны, качество и сидеров">${icon("sliders")} Настроить</button>
-            <button class="btn btn-sm" type="button" data-action="toggle" data-id="${sub.id}" title="${sub.monitored ? "Приостановить автопроверки" : "Возобновить автопроверки"}">${icon(sub.monitored ? "pause" : "play")} ${sub.monitored ? "Пауза" : "Включить"}</button>
-            <button class="icon-btn" type="button" data-action="delete" data-id="${sub.id}" title="Удалить подписку" aria-label="Удалить подписку">${icon("trash")}</button>
+            <button class="btn btn-sm btn-soft" type="button" data-action="check" data-id="${esc(sub.id)}" title="Проверить новые серии сейчас">${icon("refresh")} Проверить</button>
+            <button class="btn btn-sm" type="button" data-action="edit" data-id="${esc(sub.id)}" title="Изменить сезоны, качество и сидеров">${icon("sliders")} Настроить</button>
+            <button class="btn btn-sm" type="button" data-action="toggle" data-id="${esc(sub.id)}" title="${sub.monitored ? "Приостановить автопроверки" : "Возобновить автопроверки"}">${icon(sub.monitored ? "pause" : "play")} ${sub.monitored ? "Пауза" : "Включить"}</button>
+            <button class="icon-btn" type="button" data-action="delete" data-id="${esc(sub.id)}" title="Удалить подписку" aria-label="Удалить подписку">${icon("trash")}</button>
           </div>
         </div>
 

@@ -2,10 +2,10 @@ from __future__ import annotations
 
 from copy import deepcopy
 from typing import Any
-from urllib.parse import urlparse
 
 from .config import BOOL_FIELDS, DEFAULT_SETTINGS, INT_FIELDS, METADATA_PROVIDERS, SECRET_FIELDS
 from .db import Database
+from .security import validate_http_url
 
 URL_FIELDS = ("qbittorrent_url", "rutor_base_url", "prowlarr_url", "kinopoisk_base_url")
 
@@ -25,15 +25,10 @@ def _as_bool(value: Any) -> bool:
 
 
 def _validate_url(field: str, value: str, *, allow_empty: bool = False) -> str:
-    value = (value or "").strip().rstrip("/")
-    if not value:
-        if allow_empty:
-            return ""
-        raise SettingsError(f"Поле «{field}» не может быть пустым")
-    parsed = urlparse(value)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise SettingsError(f"Поле «{field}» должно быть полным URL, например http://localhost:8080")
-    return value
+    try:
+        return validate_http_url(value, allow_empty=allow_empty)
+    except ValueError as exc:
+        raise SettingsError(f"Поле «{field}»: {exc}") from exc
 
 
 class SettingsService:
@@ -82,7 +77,10 @@ class SettingsService:
                 # Empty secret input in the UI means "keep the saved value".
                 if isinstance(value, str) and value.strip() == "":
                     continue
-                clean[key] = str(value).strip()
+                secret = str(value).strip()
+                if len(secret) > 4096:
+                    raise SettingsError(f"Слишком длинное значение поля «{key}»")
+                clean[key] = secret
                 continue
             if key in BOOL_FIELDS:
                 clean[key] = _as_bool(value)
@@ -107,8 +105,8 @@ class SettingsService:
             if key in URL_FIELDS:
                 allow_empty = key in {"prowlarr_url", "kinopoisk_base_url"}
                 text = _validate_url(key, text, allow_empty=allow_empty)
-            elif key in {"qbittorrent_username", "qbittorrent_save_path", "qbittorrent_category", "qbittorrent_tags"}:
-                pass
+            elif len(text) > 2048:
+                raise SettingsError(f"Слишком длинное значение поля «{key}»")
             clean[key] = text
 
         for key in clear_fields or []:

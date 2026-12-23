@@ -42,7 +42,7 @@ docker run -d --name serialhub --restart unless-stopped \
   platondig/serialhub:latest
 ```
 
-Теги образа: `1.2.1`, `latest`. Обновление: `docker compose pull && docker compose up -d`
+Теги образа: `1.2.2`, `latest`. Обновление: `docker compose pull && docker compose up -d`
 (или `docker pull platondig/serialhub:latest` и пересоздать контейнер).
 
 Откройте <http://localhost:8088>. База данных хранится в `./data/serialhub.db`.
@@ -53,6 +53,8 @@ docker run -d --name serialhub --restart unless-stopped \
 > пользователя `serialhub` (uid 1000). Если папка `./data` уже создана другим владельцем
 > (например, после обновления с 1.2.0 или при запуске на Linux), выдайте ей права:
 > `sudo chown -R 1000:1000 ./data`. На Docker Desktop для macOS/Windows это обычно не требуется.
+> В `docker-compose.yml` контейнер запускается с `read_only: true`, `cap_drop: ALL`,
+> `no-new-privileges` и `tmpfs` для `/tmp`; запись возможна только в `./data`.
 
 Если `QBITTORRENT_URL` в `.env` не задан (или пуст), compose использует
 `http://host.docker.internal:8080` — это подходит, если qBittorrent запущен на том же
@@ -292,11 +294,15 @@ RuTracker не поддерживается как встроенный исто
 - **Валидация данных.** URL настроек и ссылки раздач/постеров допускают только
   `http(s)`, без логина/пароля и управляющих символов; тела запросов ограничены
   1 МиБ; поля схем ограничены по длине; секреты маскируются в API.
-- **Docker.** Контейнер запускается от непривилегированного пользователя
+- **Docker.** Образ собирается в два этапа на `python:3.12-alpine`: в runtime
+  попадает только виртуальное окружение с зависимостями, без `pip`, компиляторов и
+  кешей пакетов; при сборке применяются обновления безопасности Alpine
+  (`apk upgrade`). Контейнер запускается от непривилегированного пользователя
   `serialhub` (uid 1000; каталогу `./data` нужны права этого пользователя — см.
-  «Быстрый старт»); `X-Forwarded-*` по умолчанию принимаются только от
-  `127.0.0.1` (для reverse-proxy задайте `FORWARDED_ALLOW_IPS` и
-  `SERIALHUB_ALLOWED_HOSTS`). В `docker-compose.yml` включён `no-new-privileges`.
+  «Быстрый старт»). В `docker-compose.yml` включены `read_only: true`, `cap_drop: ALL`,
+  `no-new-privileges`, `pids_limit` и `tmpfs` для `/tmp`. `X-Forwarded-*` по
+  умолчанию принимаются только от `127.0.0.1` (для reverse-proxy задайте
+  `FORWARDED_ALLOW_IPS` и `SERIALHUB_ALLOWED_HOSTS`).
 - Для доступа из интернета ставьте СериалХаб за reverse-proxy с HTTPS (Caddy,
   Traefik, Nginx) и задайте `SERIALHUB_PASSWORD` и `SERIALHUB_ALLOWED_HOSTS`.
 

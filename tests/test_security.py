@@ -44,6 +44,22 @@ def test_security_headers_on_ui_and_api(client):
     assert api.headers.get("cache-control") == "no-store"
 
 
+def test_docker_image_and_compose_hardening():
+    root = Path(__file__).resolve().parents[1]
+    dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
+    compose = (root / "docker-compose.yml").read_text(encoding="utf-8")
+
+    assert "AS builder" in dockerfile and "AS runtime" in dockerfile
+    assert "apk upgrade --no-cache" in dockerfile
+    assert "pip uninstall" in dockerfile and "ensurepip" in dockerfile
+    assert "USER serialhub" in dockerfile
+    assert "--forwarded-allow-ips" not in dockerfile
+    assert "HEALTHCHECK" in dockerfile and 'CMD ["/opt/venv/bin/python"' in dockerfile
+
+    for required in ("read_only: true", "cap_drop:", "- ALL", "no-new-privileges:true", "tmpfs:", "pids_limit:"):
+        assert required in compose, required
+
+
 def test_frontend_has_no_inline_event_handlers():
     root = Path(__file__).resolve().parents[1] / "app" / "static"
     for path in list((root / "js").glob("*.js")) + [root / "index.html"]:

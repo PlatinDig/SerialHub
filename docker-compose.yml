@@ -1,11 +1,19 @@
 services:
   serialhub:
-    image: platondig/serialhub:1.2.1
+    image: platondig/serialhub:1.2.2
     build: .
     container_name: serialhub
     restart: unless-stopped
+    # Контейнер не должен получать новые привилегии или использовать capabilities.
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # Корневая файловая система только для чтения; запись идёт только в /data и /tmp.
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    pids_limit: 256
     ports:
       - "${SERIALHUB_PORT:-8088}:8000"
     volumes:

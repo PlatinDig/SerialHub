@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from tests.conftest import make_release, release_payload
+from tests.conftest import build_kp_series, make_release, release_payload
 
 
 def subscribe(client, **body):
@@ -307,3 +307,43 @@ def test_kinopoisk_subscription_uses_explicit_source(client):
     sub = r.json()["subscription"]
     assert sub["metadata_source"] == "tmdb"
     assert sub["tmdb_id"] == 200
+
+def test_kinopoisk_undated_next_episode_in_subscription_and_stats(client, fake_kinopoisk):
+    enable_kinopoisk(client)
+    data = build_kp_series(5401330, "Праздники", seasons=((30, 2), (3, 4)))
+    season2 = data["seasons"][1]
+    for episode in season2["episodes"][1:]:
+        episode["air_date"] = None
+    dates = [episode["air_date"] for episode in season2["episodes"]]
+    data["metadata"]["season_episode_airdates"]["2"] = dates
+    data["next_episode_to_air"] = None
+    data["last_episode_to_air"] = {
+        "season_number": 2,
+        "episode_number": 1,
+        "name": "Серия 1",
+        "air_date": season2["episodes"][0]["air_date"],
+        "overview": "",
+    }
+    fake_kinopoisk.series[5401330] = data
+
+    r = subscribe(client, title="Праздники", kinopoisk_id=5401330)
+    assert r.status_code == 201
+    sub = r.json()["subscription"]
+    assert sub["metadata"]["next_episode_to_air"] is None
+    assert sub["next_episode"] == {
+        "season_number": 2,
+        "episode_number": 2,
+        "name": "Серия 2",
+        "air_date": None,
+        "overview": "",
+    }
+
+    stats = client.get("/api/stats").json()
+    assert len(stats["upcoming"]) == 1
+    upcoming = stats["upcoming"][0]
+    assert upcoming["subscription_id"] == sub["id"]
+    assert upcoming["title"] == "Праздники"
+    assert upcoming["season_number"] == 2
+    assert upcoming["episode_number"] == 2
+    assert upcoming["air_date"] is None
+

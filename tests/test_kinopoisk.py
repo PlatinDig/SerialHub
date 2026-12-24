@@ -467,6 +467,59 @@ async def test_get_series_builds_seasons_airdates_and_metadata():
     assert air["status_label"] == "Съёмки"
 
 
+async def test_get_series_finds_next_episode_without_future_dates():
+    today = date.today()
+    past = today - timedelta(days=10)
+    future = today + timedelta(days=5)
+    movie = movie_doc(5401330, "Праздники")
+
+    season4 = {
+        "movieId": 5401330,
+        "number": 4,
+        "name": "Сезон 4",
+        "episodesCount": 4,
+        "episodes": [
+            {"number": 1, "name": "Серия 1", "airDate": past.isoformat()},
+            {"number": 2, "name": "Серия 2", "airDate": None},
+            {"number": 3, "name": "Серия 3"},
+            {"number": 4, "name": "Серия 4", "airDate": future.isoformat()},
+        ],
+        "airDate": past.isoformat(),
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1.5/movie/5401330":
+            return httpx.Response(200, json=movie)
+        assert request.url.path == "/v1.5/season"
+        return httpx.Response(
+            200,
+            json={"docs": [season4], "limit": 250, "next": None, "hasNext": False},
+        )
+
+    client, _ = make_client(handler)
+    data = await client.get_series(5401330)
+    assert data["next_episode_to_air"] == {
+        "season_number": 4,
+        "episode_number": 2,
+        "name": "Серия 2",
+        "air_date": None,
+        "overview": "",
+    }
+    assert data["last_episode_to_air"]["season_number"] == 4
+    assert data["last_episode_to_air"]["episode_number"] == 1
+    assert data["metadata"]["season_episode_airdates"]["4"] == [
+        past.isoformat(),
+        None,
+        None,
+        future.isoformat(),
+    ]
+
+    air = await client.refresh_air_info(5401330)
+    assert air["next_episode_to_air"]["episode_number"] == 2
+    assert air["season_episode_airdates"]["4"] == data["metadata"]["season_episode_airdates"]["4"]
+    assert [ep["episode_number"] for ep in air["seasons"][0]["episodes"]] == [1, 2, 3, 4]
+
+
 async def test_get_series_falls_back_to_seasons_info_when_season_endpoint_fails():
     movie = movie_doc(888, "Мажор")
     movie["seasonsInfo"] = [

@@ -15,9 +15,9 @@ import {
   qualityBadge,
   safeHttpUrl,
   toast,
-} from "./core.js?v=1.4.2";
-import { emit, refreshSubscriptions, state } from "./store.js?v=1.4.2";
-import { openSubscribeModal } from "./subscribe.js?v=1.4.2";
+} from "./core.js?v=1.4.3";
+import { emit, refreshSubscriptions, state } from "./store.js?v=1.4.3";
+import { openSubscribeModal } from "./subscribe.js?v=1.4.3";
 
 function localToday() {
   const d = new Date();
@@ -109,10 +109,14 @@ export function openSeriesDetail(seriesId, source = "tmdb") {
         if (!wrap || !seasonInfo) return;
         const episodes = seasonInfo.episodes || [];
         const today = localToday();
-        const airedCount = episodes.filter((ep) => !ep.air_date || ep.air_date <= today).length;
+        const dated = episodes.filter((ep) => Boolean(ep.air_date));
+        const airedCount = dated.filter((ep) => ep.air_date <= today).length;
+        const episodesSummary = dated.length
+          ? `Вышло серий: ${airedCount} из ${episodes.length}`
+          : `Серий: ${episodes.length}`;
         wrap.innerHTML = episodes.length
           ? `<div class="episode-list">${episodes.map((ep) => episodeItemHtml(ep, today)).join("")}</div>
-             <div class="field-hint" style="margin-top:10px">Вышло серий: ${airedCount} из ${episodes.length}${seasonInfo.air_date ? ` · премьера ${esc(formatDate(seasonInfo.air_date, { short: true }))}` : ""}</div>`
+             <div class="field-hint" style="margin-top:10px">${episodesSummary}${seasonInfo.air_date ? ` · премьера ${esc(formatDate(seasonInfo.air_date, { short: true }))}` : ""}</div>`
           : `<div class="field-hint">${esc(seasonInfo.overview || "Список серий этого сезона пока недоступен.")}</div>`;
         root.querySelectorAll("[data-series-season]").forEach((chip) => {
           chip.classList.toggle("active", Number(chip.dataset.seriesSeason) === Number(selectedSeason));
@@ -124,7 +128,10 @@ export function openSeriesDetail(seriesId, source = "tmdb") {
         if (!box) return;
         if (sub) {
           box.hidden = false;
-          box.innerHTML = `${icon("check-circle")}<span>В подписках: ${esc(pluralLabel(sub))} · скачано серий: ${Number(sub.covered_episodes || 0)}${sub.next_episode?.air_date ? ` · следующая серия ${esc(formatDate(sub.next_episode.air_date, { short: true }))}` : ""}</span>`;
+          const nextDate = sub.next_episode
+            ? ` · следующая серия ${sub.next_episode.air_date ? esc(formatDate(sub.next_episode.air_date, { short: true })) : "дата уточняется"}`
+            : "";
+          box.innerHTML = `${icon("check-circle")}<span>В подписках: ${esc(pluralLabel(sub))} · скачано серий: ${Number(sub.covered_episodes || 0)}${nextDate}</span>`;
         } else {
           box.hidden = true;
           box.innerHTML = "";
@@ -156,8 +163,9 @@ export function openSeriesDetail(seriesId, source = "tmdb") {
         (d.genres || []).slice(0, 4).forEach((g) => facts.push(`<span class="badge">${esc(g)}</span>`));
 
         const nextEp = d.next_episode_to_air;
+        const nextAirLabel = nextEp?.air_date ? describeAirDate(nextEp.air_date) : "дата уточняется";
         const nextLine = nextEp
-          ? `<div class="sub-next ${nextEp.air_date === localToday() ? "is-today" : ""}" style="margin-bottom:14px">${icon("calendar")}<span>Следующая серия: <strong>С${esc(nextEp.season_number)}E${esc(String(nextEp.episode_number).padStart(2, "0"))}</strong>${nextEp.name ? ` — ${esc(nextEp.name)}` : ""} · ${esc(describeAirDate(nextEp.air_date))}${nextEp.air_date ? ` (${esc(formatDate(nextEp.air_date, { short: true }))})` : ""}</span></div>`
+          ? `<div class="sub-next ${nextEp.air_date === localToday() ? "is-today" : ""}" style="margin-bottom:14px">${icon("calendar")}<span>Следующая серия: <strong>С${esc(nextEp.season_number)}E${esc(String(nextEp.episode_number).padStart(2, "0"))}</strong>${nextEp.name ? ` — ${esc(nextEp.name)}` : ""} · ${esc(nextAirLabel)}${nextEp.air_date ? ` (${esc(formatDate(nextEp.air_date, { short: true }))})` : ""}</span></div>`
           : "";
 
         root.innerHTML = `

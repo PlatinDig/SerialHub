@@ -17,7 +17,7 @@ import {
   seasonsLabel,
   setLoading,
   toast,
-} from "./core.js?v=1.4.2";
+} from "./core.js?v=1.4.3";
 import {
   emit,
   on,
@@ -26,9 +26,9 @@ import {
   refreshSubscriptions,
   runCheckAll,
   state,
-} from "./store.js?v=1.4.2";
-import { downloadCardHtml } from "./overview.js?v=1.4.2";
-import { openSubscribeModal } from "./subscribe.js?v=1.4.2";
+} from "./store.js?v=1.4.3";
+import { downloadCardHtml } from "./overview.js?v=1.4.3";
+import { openSubscribeModal } from "./subscribe.js?v=1.4.3";
 
 export function registerSubscriptions(register) {
   register("subscriptions", {
@@ -57,8 +57,10 @@ function airedCountOf(sub) {
   for (const [season, list] of Object.entries(airdates)) {
     if (seasons.length && !seasons.includes(Number(season))) continue;
     if (!Array.isArray(list) || !list.length) continue;
+    const dated = list.filter((d) => Boolean(d));
+    if (!dated.length) continue;
     hasInfo = true;
-    total += list.filter((d) => !d || d <= today).length;
+    total += dated.filter((d) => d <= today).length;
   }
   if (!hasInfo) {
     for (const [season, count] of Object.entries(counts)) {
@@ -80,14 +82,16 @@ function filterSubs(items) {
 
 function nextEpisodeHtml(sub) {
   const ep = sub.next_episode;
-  if (!ep || !ep.air_date) return "";
+  if (!ep) return "";
   const today = localToday();
-  const isToday = ep.air_date === today;
-  const label = describeAirDate(ep.air_date);
+  const hasDate = Boolean(ep.air_date);
+  const isToday = hasDate && ep.air_date === today;
+  const label = hasDate ? describeAirDate(ep.air_date) : "дата уточняется";
+  const dateSuffix = hasDate ? ` <span class="muted">(${esc(formatDate(ep.air_date, { short: true }))})</span>` : "";
   return `
     <div class="sub-next ${isToday ? "is-today" : ""}">
       ${icon("calendar")}
-      <span>Следующая серия: <strong>С${esc(ep.season_number)}E${esc(String(ep.episode_number).padStart(2, "0"))}</strong>${ep.name ? ` — ${esc(ep.name)}` : ""} · ${esc(label)} <span class="muted">(${esc(formatDate(ep.air_date, { short: true }))})</span></span>
+      <span>Следующая серия: <strong>С${esc(ep.season_number)}E${esc(String(ep.episode_number).padStart(2, "0"))}</strong>${ep.name ? ` — ${esc(ep.name)}` : ""} · ${esc(label)}${dateSuffix}</span>
     </div>`;
 }
 

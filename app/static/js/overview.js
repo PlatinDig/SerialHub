@@ -14,8 +14,8 @@ import {
   icon,
   posterUrl,
   relativeTime,
-} from "./core.js?v=1.4.2";
-import { emit, on, refreshStats, refreshSubscriptions, state } from "./store.js?v=1.4.2";
+} from "./core.js?v=1.4.3";
+import { emit, on, refreshStats, refreshSubscriptions, state } from "./store.js?v=1.4.3";
 
 export function registerOverview(register) {
   register("overview", {
@@ -224,16 +224,19 @@ function upcomingHtml(upcoming) {
   }
   return `<div class="upcoming-list">${upcoming
     .map((item) => {
-      const dt = new Date(`${item.air_date}T00:00:00`);
-      const day = Number.isNaN(dt.getTime()) ? "—" : dt.getDate();
-      const month = Number.isNaN(dt.getTime()) ? "" : MONTHS_SHORT[dt.getMonth()];
-      const isToday = describeAirDate(item.air_date) === "сегодня";
+      const hasDate = Boolean(item.air_date);
+      const dt = hasDate ? new Date(`${item.air_date}T00:00:00`) : null;
+      const validDate = Boolean(dt && !Number.isNaN(dt.getTime()));
+      const day = validDate ? dt.getDate() : "—";
+      const month = validDate ? MONTHS_SHORT[dt.getMonth()] : "дата";
+      const isToday = hasDate && describeAirDate(item.air_date) === "сегодня";
+      const airLabel = hasDate ? describeAirDate(item.air_date) : "дата уточняется";
       return `
         <a class="upcoming-item" href="#/subscriptions">
           <div class="upcoming-date ${isToday ? "is-today" : ""}"><strong>${day}</strong><span>${month}</span></div>
           <div class="upcoming-info">
             <strong>${esc(item.title)}</strong>
-            <span>С${esc(item.season_number)}E${esc(String(item.episode_number).padStart(2, "0"))}${item.episode_name ? ` · ${esc(item.episode_name)}` : ""} · ${esc(describeAirDate(item.air_date))}</span>
+            <span>С${esc(item.season_number)}E${esc(String(item.episode_number).padStart(2, "0"))}${item.episode_name ? ` · ${esc(item.episode_name)}` : ""} · ${esc(airLabel)}</span>
           </div>
         </a>`;
     })

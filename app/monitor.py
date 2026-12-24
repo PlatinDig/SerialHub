@@ -1042,6 +1042,19 @@ class MonitorService:
                 last = air.get("last_episode_to_air")
                 meta["last_episode_to_air"] = last or meta.get("last_episode_to_air")
                 meta["status_label"] = air.get("status_label") or meta.get("status_label")
+                air_counts = air.get("season_episode_counts")
+                if isinstance(air_counts, dict) and air_counts:
+                    counts = dict(meta.get("season_episode_counts") or {})
+                    counts.update(copy.deepcopy(air_counts))
+                    meta["season_episode_counts"] = counts
+                air_dates = air.get("season_episode_airdates")
+                if isinstance(air_dates, dict) and air_dates:
+                    airdates = dict(meta.get("season_episode_airdates") or {})
+                    airdates.update(copy.deepcopy(air_dates))
+                    meta["season_episode_airdates"] = airdates
+                air_seasons = air.get("seasons")
+                if isinstance(air_seasons, list) and air_seasons:
+                    meta["seasons"] = copy.deepcopy(air_seasons)
                 # Keep the aired-episode map fresh so full-season packs are
                 # expanded to the number of episodes that have really aired.
                 if last and last.get("season_number") is not None and last.get("episode_number"):

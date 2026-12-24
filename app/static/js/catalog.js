@@ -13,10 +13,10 @@ import {
   qualityBadge,
   safeHttpUrl,
   toast,
-} from "./core.js?v=1.4.2";
-import { emit, on, refreshStatus, refreshSubscriptions, state } from "./store.js?v=1.4.2";
-import { openSeriesDetail } from "./series.js?v=1.4.2";
-import { openSubscribeModal } from "./subscribe.js?v=1.4.2";
+} from "./core.js?v=1.4.3";
+import { emit, on, refreshStatus, refreshSubscriptions, state } from "./store.js?v=1.4.3";
+import { openSeriesDetail } from "./series.js?v=1.4.3";
+import { openSubscribeModal } from "./subscribe.js?v=1.4.3";
 
 const catalogState = {
   tab: "series",

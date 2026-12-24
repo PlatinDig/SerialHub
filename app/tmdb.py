@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 
 from .localization import localize_genres
+from .schedule import pick_next_episode
 from .settings import SettingsService
 
 logger = logging.getLogger("serialhub.tmdb")
@@ -207,11 +208,10 @@ class TMDBClient:
                 return_exceptions=True,
             )
 
-        day = date.today().isoformat()
         seasons: list[dict[str, Any]] = []
         counts: dict[str, int] = {}
         airdates: dict[str, list[str | None]] = {}
-        future_episodes: list[dict[str, Any]] = []
+        all_episodes: list[dict[str, Any]] = []
 
         for raw_season, payload in zip(raw_seasons, season_payloads):
             number = int(raw_season.get("season_number") or 0)
@@ -227,7 +227,13 @@ class TMDBClient:
                 airdates[str(number)] = []
                 episodes_public: list[dict[str, Any]] = []
             else:
-                episodes_dicts = [self._episode_from_tmdb(ep) or {} for ep in episodes_raw]
+                episodes_dicts: list[dict[str, Any]] = []
+                for raw_ep in episodes_raw:
+                    ep = self._episode_from_tmdb(raw_ep) or {}
+                    if ep.get("season_number") is None:
+                        ep["season_number"] = number
+                    episodes_dicts.append(ep)
+                    all_episodes.append(ep)
                 counts[str(number)] = len(episodes_dicts)
                 airdates[str(number)] = [ep.get("air_date") for ep in episodes_dicts]
                 episodes_public = [
@@ -239,9 +245,6 @@ class TMDBClient:
                     }
                     for ep in episodes_dicts
                 ]
-                for ep in episodes_dicts:
-                    if ep.get("air_date") and ep["air_date"] >= day:
-                        future_episodes.append(ep)
 
             seasons.append(
                 {
@@ -255,8 +258,7 @@ class TMDBClient:
                 }
             )
 
-        future_episodes.sort(key=lambda ep: (ep.get("air_date") or "9999", int(ep.get("episode_number") or 0)))
-        next_episode = _episode_future(future_episodes[0]) if future_episodes else None
+        next_episode = pick_next_episode(all_episodes, today=date.today())
         if next_episode is None:
             next_episode = self._episode_from_tmdb(data.get("next_episode_to_air"))
         last_episode = self._episode_from_tmdb(data.get("last_episode_to_air"))
@@ -302,12 +304,3 @@ class TMDBClient:
             "status_label": STATUS_LABELS.get(data.get("status") or "", data.get("status") or "—"),
         }
 
-
-def _episode_future(ep: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "season_number": ep.get("season_number"),
-        "episode_number": ep.get("episode_number"),
-        "name": ep.get("name") or "",
-        "air_date": ep.get("air_date"),
-        "overview": ep.get("overview") or "",
-    }

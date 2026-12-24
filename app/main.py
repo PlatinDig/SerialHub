@@ -41,6 +41,7 @@ from .release_parser import (
 from .kinopoisk import KinopoiskClient, KinopoiskError
 from .jellyfin import JellyfinClient, JellyfinError
 from .localization import compact_seasons, localize_genres
+from .schedule import next_episode_from_metadata
 from .scheduler import scheduler_loop
 from .schemas import LoginIn, ReleasePayload, SettingsIn, SubscribeIn, SubscriptionPatch, TestConnectionIn
 from .security import (
@@ -193,7 +194,7 @@ def serialize_subscription(
         "covered": sub.get("covered") or {},
         "covered_episodes": covered_episode_count(sub.get("covered") or {}),
         "metadata": metadata,
-        "next_episode": metadata.get("next_episode_to_air"),
+        "next_episode": next_episode_from_metadata(metadata),
         "last_episode": metadata.get("last_episode_to_air"),
         "status_label": metadata.get("status_label"),
         "genres": metadata.get("genres") or [],
@@ -993,11 +994,12 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
         downloading = sum(1 for d in public_downloads if d["status"] in {"downloading", "pending", "moving"})
         completed = sum(1 for d in public_downloads if d["status"] == "completed")
 
-        today = datetime.now(timezone.utc).date().isoformat()
+        today_dt = datetime.now(timezone.utc).date()
+        today = today_dt.isoformat()
         upcoming: list[dict[str, Any]] = []
         for sub in subs:
-            ep = (sub.get("metadata") or {}).get("next_episode_to_air")
-            if ep and ep.get("air_date") and ep.get("air_date") >= today:
+            ep = next_episode_from_metadata(sub.get("metadata") or {}, today=today_dt)
+            if ep and (not ep.get("air_date") or ep.get("air_date") >= today):
                 upcoming.append(
                     {
                         "subscription_id": sub["id"],
@@ -1009,7 +1011,13 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
                         "air_date": ep.get("air_date"),
                     }
                 )
-        upcoming.sort(key=lambda item: item["air_date"])
+        upcoming.sort(
+            key=lambda item: (
+                item["air_date"] is None,
+                item["air_date"] or "",
+                str(item.get("title") or "").lower(),
+            )
+        )
 
         return {
             "subscriptions_total": len(subs),

@@ -8,7 +8,8 @@ from typing import Any
 
 import httpx
 
-from .localization import localize_genres
+from .localization import compact_seasons, localize_genres
+from .schedule import pick_next_episode
 from .settings import SettingsService
 
 logger = logging.getLogger("serialhub.kinopoisk")
@@ -559,15 +560,7 @@ class KinopoiskClient:
 
         seasons.sort(key=lambda season: int(season["season_number"]))
 
-        future = [ep for ep in all_episodes if ep.get("air_date") and ep["air_date"] >= day]
         aired = [ep for ep in all_episodes if ep.get("air_date") and ep["air_date"] <= day]
-        future.sort(
-            key=lambda ep: (
-                ep.get("air_date") or "9999",
-                int(ep.get("season_number") or 0),
-                int(ep.get("episode_number") or 0),
-            )
-        )
         aired.sort(
             key=lambda ep: (
                 ep.get("air_date") or "",
@@ -575,7 +568,7 @@ class KinopoiskClient:
                 int(ep.get("episode_number") or 0),
             )
         )
-        next_episode = self._public_episode(future[0]) if future else None
+        next_episode = pick_next_episode(all_episodes, today=date.today())
         last_episode = self._public_episode(aired[-1]) if aired else None
 
         genres = localize_genres(
@@ -659,4 +652,7 @@ class KinopoiskClient:
             "last_episode_to_air": details.get("last_episode_to_air"),
             "status": details.get("status") or "",
             "status_label": details.get("status_label") or "—",
+            "season_episode_counts": (details.get("metadata") or {}).get("season_episode_counts") or {},
+            "season_episode_airdates": (details.get("metadata") or {}).get("season_episode_airdates") or {},
+            "seasons": compact_seasons(details),
         }

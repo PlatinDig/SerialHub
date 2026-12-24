@@ -8,6 +8,8 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
+from .config import APP_VERSION
+from .localization import has_cyrillic, localize_genres
 from .release_parser import normalize_text
 from .security import is_http_url
 from .settings import SettingsService
@@ -18,7 +20,7 @@ TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p"
 ALLOWED_IMAGE_HOSTS = ("image.tmdb.org",)
 ALLOWED_IMAGE_SUFFIXES = (".yandex.net",)
 MAX_IMAGE_BYTES = 12 * 1024 * 1024
-USER_AGENT = "SerialHub/1.3"
+USER_AGENT = f"SerialHub/{APP_VERSION}"
 
 
 class JellyfinError(Exception):
@@ -60,19 +62,36 @@ def resolve_image_url(raw: Any, *, size: str = "w780") -> str | None:
     return None
 
 
-def build_item_fields(sub: dict[str, Any]) -> dict[str, Any]:
-    """Build the Jellyfin BaseItemDto patch for a subscription."""
-    meta = sub.get("metadata") or {}
+def build_item_fields(
+    sub: dict[str, Any],
+    details: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build the Jellyfin BaseItemDto patch for a subscription.
+
+    Fields are kept in Russian: fresh provider details (if supplied) take
+    precedence over stored metadata, English TMDB genres are translated and an
+    English original title is not written over a Russian series title.
+    """
+    meta = dict(sub.get("metadata") or {})
+    if details:
+        for key in ("overview", "genres", "vote_average", "first_air_date"):
+            value = details.get(key)
+            if value not in (None, "", []):
+                meta[key] = value
     fields: dict[str, Any] = {}
 
-    title = str(sub.get("title") or "").strip()
+    title = str(sub.get("title") or (details or {}).get("title") or "").strip()
     if title:
         fields["Name"] = title
         fields["SortName"] = title
 
-    original = str(sub.get("original_title") or "").strip()
+    original = str((details or {}).get("original_title") or sub.get("original_title") or "").strip()
     if original and original != title:
-        fields["OriginalTitle"] = original
+        if has_cyrillic(original) or not has_cyrillic(title):
+            fields["OriginalTitle"] = original
+        else:
+            # The UI/library title is Russian — do not add an English original title.
+            fields["OriginalTitle"] = title
 
     try:
         year = int(sub.get("year")) if sub.get("year") is not None else None
@@ -82,10 +101,10 @@ def build_item_fields(sub: dict[str, Any]) -> dict[str, Any]:
         fields["ProductionYear"] = year
 
     overview = str(meta.get("overview") or "").strip()
-    if overview:
+    if overview and (has_cyrillic(overview) or not has_cyrillic(title)):
         fields["Overview"] = overview[:4000]
 
-    genres = [str(genre).strip() for genre in (meta.get("genres") or []) if str(genre).strip()]
+    genres = localize_genres(meta.get("genres") or [])
     if genres:
         fields["Genres"] = genres[:20]
 
@@ -265,7 +284,7 @@ class JellyfinClient:
             "Accept": "application/json",
             "User-Agent": USER_AGENT,
             "X-Emby-Token": api_key,
-            "Authorization": f'MediaBrowser Token="{api_key}", Client="SerialHub", Device="SerialHub", Version="1.3.0"',
+            "Authorization": f'MediaBrowser Token="{api_key}", Client="SerialHub", Device="SerialHub", Version="{APP_VERSION}"',
         }
         kwargs: dict[str, Any] = {
             "base_url": url,
@@ -337,20 +356,49 @@ class JellyfinClient:
     async def refresh_library(self) -> None:
         await self._request("POST", "/Library/Refresh")
 
-    async def list_series(self) -> list[dict[str, Any]]:
-        params = {
-            "Recursive": "true",
-            "IncludeItemTypes": "Series",
-            "Fields": "Path,ProviderIds,ProductionYear,Overview,OriginalTitle,Genres",
-            "Limit": "1000",
-        }
+    async def _list_items(self, params: dict[str, str], *, error_message: str) -> list[dict[str, Any]]:
         response = await self._request("GET", "/Items", params=params)
         try:
             data = response.json()
         except ValueError as exc:
-            raise JellyfinError("Jellyfin вернул некорректный список сериалов.") from exc
+            raise JellyfinError(error_message) from exc
         items = data.get("Items") if isinstance(data, dict) else None
         return [item for item in (items or []) if isinstance(item, dict)]
+
+    async def list_series(self) -> list[dict[str, Any]]:
+        return await self._list_items(
+            {
+                "Recursive": "true",
+                "IncludeItemTypes": "Series",
+                "Fields": "Path,ProviderIds,ProductionYear,Overview,OriginalTitle,Genres",
+                "Limit": "1000",
+            },
+            error_message="Jellyfin вернул некорректный список сериалов.",
+        )
+
+    async def list_seasons(self, series_id: str) -> list[dict[str, Any]]:
+        return await self._list_items(
+            {
+                "ParentId": str(series_id),
+                "Recursive": "true",
+                "IncludeItemTypes": "Season",
+                "Fields": "Overview,Path,ProviderIds",
+                "Limit": "500",
+            },
+            error_message="Jellyfin вернул некорректный список сезонов.",
+        )
+
+    async def list_episodes(self, series_id: str) -> list[dict[str, Any]]:
+        return await self._list_items(
+            {
+                "ParentId": str(series_id),
+                "Recursive": "true",
+                "IncludeItemTypes": "Episode",
+                "Fields": "Overview,Path,ProviderIds",
+                "Limit": "5000",
+            },
+            error_message="Jellyfin вернул некорректный список серий.",
+        )
 
     async def update_item_metadata(self, item_id: str, fields: dict[str, Any]) -> None:
         await self._request("POST", f"/Items/{quote(str(item_id), safe='')}", json=fields)

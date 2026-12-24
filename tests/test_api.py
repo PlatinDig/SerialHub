@@ -27,7 +27,7 @@ def manual_payload(release, **extra):
 def test_health_status_and_static(client):
     r = client.get("/api/health")
     assert r.status_code == 200
-    assert r.json() == {"status": "ok", "app": "СериалХаб", "version": "1.3.0"}
+    assert r.json() == {"status": "ok", "app": "СериалХаб", "version": "1.4.0"}
     assert r.headers["x-content-type-options"] == "nosniff"
     assert r.headers["cache-control"] == "no-store"
 
@@ -680,7 +680,7 @@ def test_auto_subscription_rejects_bad_candidates(client, fake_providers):
     assert grabbed_ids == ["rutor:8"]  # the 720p release for season 2 is valid for "any"
 
 
-def test_max_grabs_per_check(client, fake_providers):
+def test_max_grabs_per_check(client, fake_providers, fake_qbit):
     fake_providers.releases = [
         make_release(200 + number, f"Мажор [S02E{number:02d}] (2026) WEB-DL 1080p", seeders=20 - number)
         for number in range(1, 7)
@@ -692,11 +692,133 @@ def test_max_grabs_per_check(client, fake_providers):
     assert [g["episodes"][0][1] for g in body["check"]["grabbed"]] == [1, 2, 3, 4, 5]
     sub = body["subscription"]
     assert sub["covered"] == {"2": [[1, 5]]}
+    # Parallel episode grabs are still downloading: none of them is cancelled.
+    assert fake_qbit.delete_calls == []
 
     r = client.post(f"/api/subscriptions/{sub['id']}/check")
     check = r.json()["check"]
     assert [g["episodes"][0][1] for g in check["grabbed"]] == [6]
     assert r.json()["subscription"]["covered"] == {"2": [[1, 6]]}
+    assert fake_qbit.delete_calls == []
+
+
+def test_new_release_removes_old_completed_torrent_but_keeps_files(
+    client, fake_providers, fake_tmdb, fake_qbit
+):
+    fake_providers.releases = [make_release(1, "Мажор [S02] (2026) WEB-DL 1080p", seeders=20)]
+    sub = subscribe(client, title="Мажор", tmdb_id=200).json()["subscription"]
+    sub_id = sub["id"]
+    old_hash = sub["downloads"][0]["info_hash"]
+    fake_qbit.set_state(old_hash, state="uploading", progress=1.0, downloaded=1_000_000_000, eta=0)
+
+    fake_tmdb.air_episode(200, 2, 5)
+    fake_providers.releases.append(make_release(4, "Мажор [S02E05] (2026) WEB-DL 1080p", seeders=15))
+    r = client.post(f"/api/subscriptions/{sub_id}/check")
+    assert r.status_code == 200
+    check = r.json()["check"]
+    assert check["status"] == "ok"
+    assert [g["title"] for g in check["grabbed"]] == ["Мажор [S02E05] (2026) WEB-DL 1080p"]
+
+    # Old torrent is removed from qBittorrent, but its downloaded files are kept for Jellyfin.
+    assert old_hash not in fake_qbit.torrents
+    assert fake_qbit.delete_calls == [{"hashes": [old_hash], "delete_files": False}]
+
+    sub2 = r.json()["subscription"]
+    old_dl = next(d for d in sub2["downloads"] if d["info_hash"] == old_hash)
+    assert old_dl["status"] == "replaced"
+    assert old_dl["status_label"] == "Заменено новой раздачей"
+    assert old_dl["episodes"] == [[2, 1, 4]]
+    new_dl = next(d for d in sub2["downloads"] if d["info_hash"] != old_hash)
+    assert new_dl["status"] == "downloading"
+    assert new_dl["episodes"] == [[2, 5, 5]]
+    assert sub2["covered"] == {"2": [[1, 5]]}
+
+    events = client.get("/api/events", params={"subscription_id": sub_id}).json()["items"]
+    assert any("Старый торрент удалён" in ev["message"] and "файлы сохранены" in ev["message"] for ev in events)
+
+    # A progress refresh keeps the historical status: it does not become "not_found".
+    client.post(f"/api/subscriptions/{sub_id}/check")
+    refreshed = client.get(f"/api/subscriptions/{sub_id}").json()["subscription"]
+    old_after = next(d for d in refreshed["downloads"] if d["info_hash"] == old_hash)
+    assert old_after["status"] == "replaced"
+
+
+def test_new_release_keeps_active_old_torrent_when_episodes_not_covered(
+    client, fake_providers, fake_tmdb, fake_qbit
+):
+    fake_providers.releases = [make_release(1, "Мажор [S02] (2026) WEB-DL 1080p", seeders=20)]
+    sub = subscribe(client, title="Мажор", tmdb_id=200).json()["subscription"]
+    sub_id = sub["id"]
+    old_hash = sub["downloads"][0]["info_hash"]
+    # Old torrent is still downloading (episodes 1-4 of season 2).
+    fake_qbit.set_state(old_hash, state="downloading", progress=0.4)
+
+    fake_tmdb.air_episode(200, 2, 5)
+    fake_providers.releases.append(make_release(4, "Мажор [S02E05] (2026) WEB-DL 1080p", seeders=15))
+    r = client.post(f"/api/subscriptions/{sub_id}/check")
+    assert r.status_code == 200
+    assert [g["title"] for g in r.json()["check"]["grabbed"]] == [
+        "Мажор [S02E05] (2026) WEB-DL 1080p"
+    ]
+    # The new single-episode release does not cover episodes 1-4 of the old torrent.
+    assert old_hash in fake_qbit.torrents
+    assert fake_qbit.delete_calls == []
+    old_dl = next(d for d in r.json()["subscription"]["downloads"] if d["info_hash"] == old_hash)
+    assert old_dl["status"] == "downloading"
+
+
+def test_new_pack_replaces_active_old_torrent_covering_its_episodes(
+    client, fake_providers, fake_tmdb, fake_qbit
+):
+    fake_providers.releases = [
+        make_release(1, "Мажор [S02E01-04] (2026) WEB-DL 1080p", seeders=20)
+    ]
+    sub = subscribe(client, title="Мажор", tmdb_id=200).json()["subscription"]
+    sub_id = sub["id"]
+    old_hash = sub["downloads"][0]["info_hash"]
+    fake_qbit.set_state(old_hash, state="downloading", progress=0.4)
+
+    # Episode 5 airs and a full-season pack appears covering every old episode.
+    fake_tmdb.air_episode(200, 2, 5)
+    fake_providers.releases.append(
+        make_release(5, "Мажор [S02] (2026) WEB-DL 1080p", seeders=50)
+    )
+    r = client.post(f"/api/subscriptions/{sub_id}/check")
+    assert r.status_code == 200
+    assert old_hash not in fake_qbit.torrents
+    assert fake_qbit.delete_calls == [{"hashes": [old_hash], "delete_files": False}]
+
+
+def test_old_torrent_delete_error_does_not_cancel_grab(
+    client, fake_providers, fake_tmdb, fake_qbit, monkeypatch
+):
+    fake_providers.releases = [make_release(1, "Мажор [S02] (2026) WEB-DL 1080p", seeders=20)]
+    sub = subscribe(client, title="Мажор", tmdb_id=200).json()["subscription"]
+    sub_id = sub["id"]
+    old_hash = sub["downloads"][0]["info_hash"]
+    fake_qbit.set_state(old_hash, state="uploading", progress=1.0, eta=0)
+
+    from app.qbittorrent import QBittorrentError
+
+    async def failing_delete(hashes, *, delete_files=False):
+        raise QBittorrentError("qBittorrent недоступен")
+
+    monkeypatch.setattr(fake_qbit, "delete_torrents", failing_delete)
+
+    fake_tmdb.air_episode(200, 2, 5)
+    fake_providers.releases.append(make_release(4, "Мажор [S02E05] (2026) WEB-DL 1080p", seeders=15))
+    r = client.post(f"/api/subscriptions/{sub_id}/check")
+    assert r.status_code == 200
+    check = r.json()["check"]
+    assert check["status"] == "ok"
+    assert [g["title"] for g in check["grabbed"]] == ["Мажор [S02E05] (2026) WEB-DL 1080p"]
+    # The new torrent was still added; the old one stays active and recorded as error log only.
+    new_title = "Мажор [S02E05] (2026) WEB-DL 1080p"
+    assert any(d["title"] == new_title for d in r.json()["subscription"]["downloads"])
+    events = client.get("/api/events", params={"subscription_id": sub_id}).json()["items"]
+    assert any("Не удалось удалить старые раздачи" in ev["message"] for ev in events)
+    old_dl = next(d for d in r.json()["subscription"]["downloads"] if d["info_hash"] == old_hash)
+    assert old_dl["status"] == "completed"
 
 
 # ---------------------------------------------------------------------------

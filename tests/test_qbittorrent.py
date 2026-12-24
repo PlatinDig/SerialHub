@@ -100,6 +100,43 @@ async def test_api_key_auth_skips_login_and_reuses_session():
 
 
 @pytest.mark.asyncio
+async def test_delete_torrents_keeps_files_by_default():
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path == "/api/v2/torrents/delete":
+            return httpx.Response(200)
+        return httpx.Response(404)
+
+    client, _ = make_client(handler, api_key="secret-key")
+    try:
+        await client.delete_torrents([HASH_A, HASH_B, HASH_A])
+        await client.delete_torrents([HASH_B], delete_files=True)
+        delete_calls = [r for r in seen if r.url.path == "/api/v2/torrents/delete"]
+        assert len(delete_calls) == 2
+        first = form_of(delete_calls[0])
+        assert first == {"hashes": f"{HASH_A}|{HASH_B}", "deleteFiles": "false"}
+        second = form_of(delete_calls[1])
+        assert second == {"hashes": HASH_B, "deleteFiles": "true"}
+        # Empty hash lists do not hit qBittorrent.
+        await client.delete_torrents([])
+        assert len([r for r in seen if r.url.path == "/api/v2/torrents/delete"]) == 2
+
+        async def failing(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(500)
+
+        bad_client, _ = make_client(failing, api_key="secret-key")
+        try:
+            with pytest.raises(QBittorrentError):
+                await bad_client.delete_torrents([HASH_A])
+        finally:
+            await bad_client.aclose()
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
 async def test_api_key_rejected_falls_back_to_login_and_cookie():
     seen: list[httpx.Request] = []
     state = {"logged_in": False}

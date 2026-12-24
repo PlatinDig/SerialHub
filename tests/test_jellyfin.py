@@ -70,7 +70,8 @@ def test_build_item_fields():
     assert fields == {
         "Name": "Мажор",
         "SortName": "Мажор",
-        "OriginalTitle": "Major",
+        # Russian title is kept instead of the English original title.
+        "OriginalTitle": "Мажор",
         "ProductionYear": 2026,
         "Overview": "Описание сериала.",
         "Genres": ["Детектив", "Драма"],
@@ -78,6 +79,28 @@ def test_build_item_fields():
         "PremiereDate": "2026-01-15T00:00:00.0000000Z",
         "ProviderIds": {"Tmdb": "200"},
     }
+
+    localized = build_item_fields(
+        {
+            "title": "Мажор",
+            "original_title": "Major",
+            "year": 2026,
+            "metadata": {"overview": "English overview", "genres": ["Crime"]},
+        },
+        details={
+            "overview": "Русское описание из свежих метаданных.",
+            "genres": ["Crime", "Drama", "Crime"],
+        },
+    )
+    assert localized["Genres"] == ["Криминал", "Драма"]
+    assert localized["Overview"] == "Русское описание из свежих метаданных."
+    # English-only overview is not written over a Russian series.
+    assert "Overview" not in build_item_fields(
+        {
+            "title": "Мажор",
+            "metadata": {"overview": "English overview", "genres": ["Drama"]},
+        }
+    )
 
     kp_fields = build_item_fields(
         {
@@ -164,6 +187,26 @@ async def test_jellyfin_client_http_protocol(tmp_path):
             assert request.method == "POST"
             return httpx.Response(204)
         if request.url.path == "/Items":
+            kind = request.url.params.get("IncludeItemTypes")
+            if kind == "Season":
+                return httpx.Response(
+                    200,
+                    json={"Items": [{"Id": "season-2", "Name": "Season 2", "IndexNumber": 2}]},
+                )
+            if kind == "Episode":
+                return httpx.Response(
+                    200,
+                    json={
+                        "Items": [
+                            {
+                                "Id": "episode-1",
+                                "Name": "Pilot",
+                                "ParentIndexNumber": 2,
+                                "IndexNumber": 1,
+                            }
+                        ]
+                    },
+                )
             return httpx.Response(
                 200,
                 json={"Items": [{"Id": "item-1", "Name": "Мажор", "Path": "/downloads/Мажор"}], "TotalRecordCount": 1},
@@ -195,6 +238,15 @@ async def test_jellyfin_client_http_protocol(tmp_path):
     assert items_call["query"]["Recursive"] == "true"
     assert items_call["query"]["IncludeItemTypes"] == "Series"
     assert "Path" in items_call["query"]["Fields"]
+
+    seasons = await client.list_seasons("item-1")
+    assert seasons == [{"Id": "season-2", "Name": "Season 2", "IndexNumber": 2}]
+    episodes = await client.list_episodes("item-1")
+    assert episodes[0]["ParentIndexNumber"] == 2 and episodes[0]["IndexNumber"] == 1
+    season_call = next(
+        call for call in calls if call["query"].get("IncludeItemTypes") == "Season"
+    )
+    assert season_call["query"]["ParentId"] == "item-1"
 
     await client.update_item_metadata("item-1", {"Name": "Мажор", "ProductionYear": 2026})
     update_call = next(call for call in calls if call["path"] == "/Items/item-1")
@@ -448,6 +500,73 @@ def test_manual_jellyfin_sync_applies_metadata_and_poster(
     jellyfin_events = [ev for ev in events if ev["kind"] == "jellyfin"]
     assert len(jellyfin_events) == 1
     assert "Jellyfin" in jellyfin_events[0]["message"] and "Мажор" in jellyfin_events[0]["message"]
+
+
+def test_manual_jellyfin_sync_localizes_seasons_and_uses_latest_season_poster(
+    client, app, fake_providers, fake_qbit, fake_jellyfin
+):
+    client.put(
+        "/api/settings",
+        json={"jellyfin_url": "http://jellyfin:8096", "jellyfin_api_key": "jf-key"},
+    )
+    series = app.state.fake_tmdb.series[200]
+    series["genres"] = ["Crime", "Drama"]
+    series["original_title"] = "Major"
+    series["overview"] = "Русское описание сериала."
+    latest = series["seasons"][-1]
+    latest["name"] = "Season 2"
+    latest["poster_path"] = "/season2.jpg"
+    latest["episodes"][0]["name"] = "Pilot"
+    latest["episodes"][1]["name"] = "Серия 2"
+    latest["episodes"][1]["overview"] = "Описание второй серии."
+    series["seasons"][0]["poster_path"] = "/season1.jpg"
+
+    fake_providers.releases = [make_release(1, "Мажор [S02] (2026) WEB-DL 1080p", seeders=20)]
+    sub = subscribe(client, title="Мажор", tmdb_id=200).json()["subscription"]
+    sub_id = sub["id"]
+
+    fake_jellyfin.add_series("jf-1", "Мажор", "/downloads/Мажор")
+    fake_jellyfin.add_season("jf-s1", "jf-1", 1, "Season 1")
+    fake_jellyfin.add_season("jf-s2", "jf-1", 2, "Season 2")
+    fake_jellyfin.add_episode("jf-e1", "jf-1", 2, 1, "Pilot")
+    fake_jellyfin.add_episode("jf-e2", "jf-1", 2, 2, "Episode 2")
+
+    r = client.post(f"/api/subscriptions/{sub_id}/jellyfin")
+    assert r.status_code == 200
+    result = r.json()["jellyfin"]
+    assert result["ok"] is True
+    assert result["poster"] is True
+    assert result["season_poster"] is True
+    assert result["poster_season"] == 2
+    assert result["seasons_localized"] == 2
+    assert result["episodes_localized"] == 2
+
+    # Jellyfin Series Primary gets the latest season poster; each season gets its own.
+    assert fake_jellyfin.image_downloads == [
+        "https://image.tmdb.org/t/p/w780/season2.jpg",
+        "https://image.tmdb.org/t/p/w1280/backdrop.jpg",
+        "https://image.tmdb.org/t/p/w780/season1.jpg",
+    ]
+    assert [(c[0], c[1], c[4]) for c in fake_jellyfin.image_calls] == [
+        ("jf-1", "Primary", None),
+        ("jf-1", "Backdrop", 0),
+        ("jf-s1", "Primary", None),
+        ("jf-s2", "Primary", None),
+    ]
+
+    updates = {item_id: fields for item_id, fields in fake_jellyfin.update_calls}
+    assert updates["jf-1"]["Genres"] == ["Криминал", "Драма"]
+    assert updates["jf-1"]["OriginalTitle"] == "Мажор"
+    assert updates["jf-1"]["Overview"] == "Русское описание сериала."
+    assert updates["jf-s1"]["Name"] == "Сезон 1"
+    assert updates["jf-s2"]["Name"] == "Сезон 2"
+    assert updates["jf-e1"]["Name"] == "Серия 1"
+    assert updates["jf-e2"] == {"Name": "Серия 2", "Overview": "Описание второй серии."}
+    events = client.get("/api/events", params={"subscription_id": sub_id}).json()["items"]
+    jellyfin_event = next(ev for ev in events if ev["kind"] == "jellyfin")
+    assert "постер сезона 2" in jellyfin_event["message"]
+    assert "сезонов: 2" in jellyfin_event["message"]
+    assert "серий: 2" in jellyfin_event["message"]
 
 
 def test_manual_jellyfin_sync_not_found_warnings_and_errors(

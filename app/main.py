@@ -40,6 +40,7 @@ from .release_parser import (
 )
 from .kinopoisk import KinopoiskClient, KinopoiskError
 from .jellyfin import JellyfinClient, JellyfinError
+from .localization import compact_seasons, localize_genres
 from .scheduler import scheduler_loop
 from .schemas import LoginIn, ReleasePayload, SettingsIn, SubscribeIn, SubscriptionPatch, TestConnectionIn
 from .security import (
@@ -69,6 +70,7 @@ DOWNLOAD_STATE_LABELS = {
     "error": "Ошибка",
     "moving": "Перемещение",
     "not_found": "Не найдена в qBittorrent",
+    "replaced": "Заменено новой раздачей",
 }
 
 _COMPLETED_STATES = {
@@ -98,6 +100,8 @@ def _download_status(download: dict[str, Any]) -> str:
         return "pending"
     if state == "not_found":
         return "not_found"
+    if state == "replaced":
+        return "replaced"
     if state in _COMPLETED_STATES:
         return "completed"
     if state in {"error", "missingFiles"}:
@@ -212,12 +216,13 @@ def series_metadata(details: dict[str, Any]) -> dict[str, Any]:
             "last_episode_to_air": details.get("last_episode_to_air"),
             "status": details.get("status"),
             "status_label": details.get("status_label"),
-            "genres": details.get("genres") or [],
+            "genres": localize_genres(details.get("genres") or []),
             "overview": details.get("overview") or "",
             "networks": details.get("networks") or [],
             "first_air_date": details.get("first_air_date"),
             "backdrop_path": details.get("backdrop_path"),
             "vote_average": details.get("vote_average"),
+            "seasons": compact_seasons(details),
         }
     )
     return metadata

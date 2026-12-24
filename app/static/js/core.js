@@ -286,7 +286,9 @@ export function safeHttpUrl(value, { allowRelative = false } = {}) {
 
 function mediaUrl(path, size) {
   if (!path) return null;
-  const raw = String(path).trim();
+  let raw = String(path).trim();
+  // Avoid mixed-content blocking when SerialHub is served over HTTPS.
+  if (/^http:\/\//i.test(raw)) raw = `https://${raw.slice(7)}`;
   if (/^https?:\/\//i.test(raw)) return safeHttpUrl(raw);
   const relative = safeHttpUrl(raw, { allowRelative: true });
   if (!relative || !relative.startsWith("/")) return null;
@@ -321,16 +323,17 @@ export function posterBlock(posterPath, title, { size = "w342", showShade = true
   const url = posterUrl(posterPath, size);
   const fallback = `<div class="poster-fallback">${icon("film")}<span>${esc(title || "Без постера")}</span></div>`;
   if (!url) return fallback;
-  return `<img src="${esc(url)}" alt="Постер «${esc(title)}»" loading="lazy">${fallback}${showShade ? '<div class="poster-shade"></div>' : ""}`;
+  return `<img src="${esc(url)}" alt="Постер «${esc(title)}»" loading="lazy" decoding="async" referrerpolicy="no-referrer">${fallback}${showShade ? '<div class="poster-shade"></div>' : ""}`;
 }
 
-/* The fallback must sit behind the image; this variant is used where a broken image should reveal the placeholder. */
+/* The fallback sits behind the image (z-index) and stays visible if loading fails
+ * and the global error listener removes the broken <img>. */
 export function posterHtml(posterPath, title) {
   const url = posterUrl(posterPath, "w342");
   if (!url) {
     return `<div class="poster-fallback">${icon("film")}<span>${esc(title || "Без постера")}</span></div>`;
   }
-  return `<div class="poster-fallback">${icon("film")}<span>${esc(title || "Без постера")}</span></div><img src="${esc(url)}" alt="" loading="lazy">`;
+  return `<div class="poster-fallback">${icon("film")}<span>${esc(title || "Без постера")}</span></div><img src="${esc(url)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer">`;
 }
 
 export function parsedSummary(parsed) {
@@ -361,6 +364,7 @@ const DOWNLOAD_TONE = {
   paused: "amber",
   moving: "blue",
   not_found: "red",
+  replaced: "",
   error: "red",
 };
 

@@ -29,6 +29,13 @@ from .jellyfin import (
     match_series_items,
     resolve_image_url,
 )
+from .localization import (
+    compact_seasons,
+    has_cyrillic,
+    localize_genres,
+    russian_episode_name,
+    russian_season_name,
+)
 from .settings import SettingsService
 from .tmdb import TMDBClient, TMDBError
 
@@ -281,6 +288,77 @@ class MonitorService:
             manual=True,
         )
 
+    async def _load_jellyfin_details(self, sub: dict[str, Any]) -> dict[str, Any] | None:
+        source = self._sub_source(sub)
+        try:
+            if (
+                source == "kinopoisk"
+                and sub.get("kinopoisk_id")
+                and self.kinopoisk is not None
+                and self.kinopoisk.is_configured()
+            ):
+                return await self.kinopoisk.get_series(int(sub["kinopoisk_id"]))
+            if source == "tmdb" and sub.get("tmdb_id") and self.tmdb.is_configured():
+                return await self.tmdb.get_series(int(sub["tmdb_id"]))
+        except (TMDBError, KinopoiskError) as exc:
+            logger.info("Jellyfin metadata refresh failed for %s: %s", sub.get("title"), exc.message)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Jellyfin metadata refresh crashed for %s", sub.get("title"))
+        return None
+
+    @staticmethod
+    def _apply_details_to_sub(
+        sub: dict[str, Any],
+        details: dict[str, Any] | None,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        meta = copy.deepcopy(sub.get("metadata") or {})
+        seasons = compact_seasons(details)
+        if not details:
+            return {**sub, "metadata": meta}, list(meta.get("seasons") or [])
+        for key in (
+            "overview",
+            "genres",
+            "first_air_date",
+            "backdrop_path",
+            "vote_average",
+            "status",
+            "status_label",
+            "networks",
+        ):
+            value = details.get(key)
+            if value in (None, "", []):
+                continue
+            meta[key] = localize_genres(value) if key == "genres" else value
+        if seasons:
+            meta["seasons"] = seasons
+        else:
+            seasons = list(meta.get("seasons") or [])
+
+        title = str(sub.get("title") or "").strip()
+        detail_title = str(details.get("title") or "").strip()
+        if detail_title and (not title or has_cyrillic(detail_title) or not has_cyrillic(title)):
+            title = detail_title
+        updated = {
+            **sub,
+            "title": title,
+            "original_title": details.get("original_title") or sub.get("original_title"),
+            "year": details.get("year") or sub.get("year"),
+            "poster_path": details.get("poster_path") or sub.get("poster_path"),
+            "metadata": meta,
+        }
+        return updated, seasons
+
+    @staticmethod
+    def _as_int(value: Any) -> int | None:
+        if value is None or value == "":
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
     async def sync_jellyfin_subscription(
         self,
         sub_id: int,
@@ -290,7 +368,7 @@ class MonitorService:
         delay: float = 0.0,
         manual: bool = True,
     ) -> dict[str, Any]:
-        """Apply title, year, poster and other metadata to Jellyfin items."""
+        """Apply Russian title, genres, seasons, episodes and posters to Jellyfin."""
         if self.jellyfin is None or not self.jellyfin.is_configured():
             return {
                 "ok": False,
@@ -312,6 +390,21 @@ class MonitorService:
             try:
                 if refresh_library:
                     await self.jellyfin.refresh_library()
+                details = await self._load_jellyfin_details(sub)
+                if details:
+                    effective_sub, seasons = self._apply_details_to_sub(sub, details)
+                    self.db.update_subscription(
+                        sub_id,
+                        {
+                            "metadata": effective_sub["metadata"],
+                            "poster_path": effective_sub.get("poster_path"),
+                        },
+                    )
+                    sub = effective_sub
+                    match_sub = {**sub, "downloads": downloads}
+                else:
+                    seasons = list((sub.get("metadata") or {}).get("seasons") or [])
+
                 matched: list[dict[str, Any]] = []
                 for attempt in range(max(1, int(attempts))):
                     items = await self.jellyfin.list_series()
@@ -335,31 +428,84 @@ class MonitorService:
                         )
                     return {"ok": False, "error": error, "found": 0}
 
-                fields = build_item_fields(sub)
+                fields = build_item_fields(sub, details)
                 warnings: list[str] = []
-                poster_bytes: bytes | None = None
-                poster_type = ""
-                poster_url = resolve_image_url(sub.get("poster_path"), size="w780")
-                if poster_url:
+                image_cache: dict[tuple[str, str], tuple[bytes, str] | None] = {}
+
+                async def fetch_image(
+                    raw_path: Any,
+                    *,
+                    size: str,
+                    label: str,
+                ) -> tuple[bytes, str] | None:
+                    value = str(raw_path or "").strip()
+                    if not value:
+                        return None
+                    key = (value, size)
+                    if key in image_cache:
+                        return image_cache[key]
+                    url = resolve_image_url(value, size=size)
+                    if not url:
+                        image_cache[key] = None
+                        return None
                     try:
-                        poster_bytes, poster_type = await self.jellyfin.download_image(poster_url)
+                        data_and_type = await self.jellyfin.download_image(url)
                     except JellyfinError as exc:
-                        warnings.append(f"Постер не загружен: {exc.message}")
-                else:
+                        warnings.append(f"{label} не загружен: {exc.message}")
+                        image_cache[key] = None
+                        return None
+                    image_cache[key] = data_and_type
+                    return data_and_type
+
+                ordered_seasons = sorted(
+                    (season for season in seasons if self._as_int(season.get("season_number"))),
+                    key=lambda season: int(season["season_number"]),
+                    reverse=True,
+                )
+                season_poster_path: str | None = None
+                season_poster_number: int | None = None
+                for season in ordered_seasons:
+                    poster_candidate = str(season.get("poster_path") or "").strip()
+                    if poster_candidate:
+                        season_poster_path = poster_candidate
+                        season_poster_number = int(season["season_number"])
+                        break
+
+                candidates: list[tuple[str, str, bool]] = []
+                if season_poster_path:
+                    candidates.append((season_poster_path, "Постер последнего сезона", True))
+                series_poster = str(sub.get("poster_path") or "").strip()
+                if series_poster and series_poster != (season_poster_path or ""):
+                    candidates.append((series_poster, "Постер", False))
+                if not candidates:
                     warnings.append("Постер не задан у сериала.")
 
-                backdrop_bytes: bytes | None = None
-                backdrop_type = ""
-                backdrop_url = resolve_image_url(
-                    (sub.get("metadata") or {}).get("backdrop_path"), size="w1280"
+                poster_bytes: bytes | None = None
+                poster_type = ""
+                used_season_poster = False
+                for raw_path, label, is_season in candidates:
+                    result = await fetch_image(raw_path, size="w780", label=label)
+                    if result is not None:
+                        poster_bytes, poster_type = result
+                        used_season_poster = is_season
+                        break
+
+                backdrop_result = await fetch_image(
+                    (sub.get("metadata") or {}).get("backdrop_path"),
+                    size="w1280",
+                    label="Фон",
                 )
-                if backdrop_url:
-                    try:
-                        backdrop_bytes, backdrop_type = await self.jellyfin.download_image(backdrop_url)
-                    except JellyfinError as exc:
-                        warnings.append(f"Фон не загружен: {exc.message}")
+                backdrop_bytes, backdrop_type = backdrop_result if backdrop_result else (None, "")
+
+                seasons_by_number = {
+                    int(season["season_number"]): season
+                    for season in seasons
+                    if self._as_int(season.get("season_number"))
+                }
 
                 applied_items: list[dict[str, Any]] = []
+                seasons_localized = 0
+                episodes_localized = 0
                 for item in matched:
                     item_id = str(item.get("Id") or item.get("id"))
                     await self.jellyfin.update_item_metadata(item_id, fields)
@@ -374,6 +520,69 @@ class MonitorService:
                     applied_items.append(
                         {"id": item_id, "name": item.get("Name") or item.get("name") or ""}
                     )
+
+                    season_items: list[dict[str, Any]] = []
+                    try:
+                        season_items = await self.jellyfin.list_seasons(item_id)
+                    except JellyfinError as exc:
+                        warnings.append(f"Сезоны Jellyfin не получены: {exc.message}")
+                    for season_item in season_items:
+                        season_id = str(season_item.get("Id") or season_item.get("id") or "").strip()
+                        number = self._as_int(
+                            season_item.get("IndexNumber")
+                            if season_item.get("IndexNumber") is not None
+                            else season_item.get("ParentIndexNumber")
+                        )
+                        if not season_id or number is None or number < 1:
+                            continue
+                        season_meta = seasons_by_number.get(number) or {}
+                        season_fields: dict[str, Any] = {
+                            "Name": russian_season_name(number, season_meta.get("name"))
+                        }
+                        overview = str(season_meta.get("overview") or "").strip()
+                        if overview and has_cyrillic(overview):
+                            season_fields["Overview"] = overview[:4000]
+                        await self.jellyfin.update_item_metadata(season_id, season_fields)
+                        seasons_localized += 1
+                        season_poster = str(season_meta.get("poster_path") or "").strip()
+                        if season_poster:
+                            season_image = await fetch_image(
+                                season_poster,
+                                size="w780",
+                                label=f"Постер сезона {number}",
+                            )
+                            if season_image is not None:
+                                await self.jellyfin.upload_image(
+                                    season_id, "Primary", season_image[0], season_image[1]
+                                )
+
+                    episode_items: list[dict[str, Any]] = []
+                    try:
+                        episode_items = await self.jellyfin.list_episodes(item_id)
+                    except JellyfinError as exc:
+                        warnings.append(f"Серии Jellyfin не получены: {exc.message}")
+                    for episode_item in episode_items:
+                        episode_id = str(episode_item.get("Id") or episode_item.get("id") or "").strip()
+                        season_number = self._as_int(episode_item.get("ParentIndexNumber"))
+                        episode_number = self._as_int(episode_item.get("IndexNumber"))
+                        if not episode_id or season_number is None or episode_number is None:
+                            continue
+                        if season_number < 1 or episode_number < 1:
+                            continue
+                        episode_meta: dict[str, Any] = {}
+                        season_meta = seasons_by_number.get(season_number) or {}
+                        for candidate_ep in season_meta.get("episodes") or []:
+                            if self._as_int(candidate_ep.get("episode_number")) == episode_number:
+                                episode_meta = candidate_ep
+                                break
+                        episode_fields: dict[str, Any] = {
+                            "Name": russian_episode_name(episode_number, episode_meta.get("name"))
+                        }
+                        ep_overview = str(episode_meta.get("overview") or "").strip()
+                        if ep_overview and has_cyrillic(ep_overview):
+                            episode_fields["Overview"] = ep_overview[:4000]
+                        await self.jellyfin.update_item_metadata(episode_id, episode_fields)
+                        episodes_localized += 1
             except JellyfinError as exc:
                 error = str(exc)
                 previous = (sub.get("metadata") or {}).get("jellyfin") or {}
@@ -407,7 +616,11 @@ class MonitorService:
                 "items": applied_items,
                 "title": fields.get("Name"),
                 "poster": bool(poster_bytes),
+                "season_poster": bool(used_season_poster),
+                "poster_season": season_poster_number if used_season_poster else None,
                 "backdrop": bool(backdrop_bytes),
+                "seasons_localized": seasons_localized,
+                "episodes_localized": episodes_localized,
                 "warnings": warnings,
                 "applied_at": applied_at,
                 "checked_at": applied_at,
@@ -415,9 +628,17 @@ class MonitorService:
             remember(result_payload)
             pieces = ["название", "год", "описание"]
             if poster_bytes:
-                pieces.append("постер")
+                pieces.append(
+                    f"постер сезона {season_poster_number}"
+                    if used_season_poster
+                    else "постер"
+                )
             if backdrop_bytes:
                 pieces.append("фон")
+            if seasons_localized:
+                pieces.append(f"сезонов: {seasons_localized}")
+            if episodes_localized:
+                pieces.append(f"серий: {episodes_localized}")
             self.db.add_event(
                 "jellyfin",
                 f"Jellyfin: метаданные применены для «{sub['title']}» — {', '.join(pieces)}"
@@ -662,7 +883,106 @@ class MonitorService:
             sub_id,
         )
         logger.info("Grabbed %s for subscription %s (%s)", release.title, sub_id, episode_label)
+        await self._cleanup_old_torrents(
+            sub_id,
+            new_download=download,
+            new_ranges=resolved,
+            client=client,
+        )
         return download
+
+    async def _cleanup_old_torrents(
+        self,
+        sub_id: int,
+        *,
+        new_download: dict[str, Any],
+        new_ranges: list[list[int]],
+        client: Any,
+    ) -> None:
+        """Remove superseded torrents of the same subscription from qBittorrent.
+
+        Completed torrents are always removed (files stay on disk for
+        Jellyfin). Incomplete torrents are removed only when the new release
+        covers all of their episodes, so parallel per-episode grabs in one
+        check are not cancelled.
+        """
+        old_downloads = [
+            old
+            for old in self.db.list_downloads(sub_id)
+            if int(old.get("id") or 0) != int(new_download.get("id") or 0)
+            and str(old.get("qbit_state") or "") not in {"replaced", "not_found"}
+        ]
+        if not old_downloads:
+            return
+        torrents: list[dict[str, Any]] | None = None
+        try:
+            # Fetch every torrent: subscriptions may use a custom tag setting,
+            # and matching by hash/tag is enough to find the old ones.
+            torrents = await client.torrents_info()
+        except QBittorrentError:
+            torrents = None
+        by_hash: dict[str, dict[str, Any]] = {}
+        by_tag: dict[str, dict[str, Any]] = {}
+        for torrent in torrents or []:
+            info_hash = str(torrent.get("hash") or "").lower()
+            if info_hash:
+                by_hash[info_hash] = torrent
+            for tag in str(torrent.get("tags") or "").split(","):
+                clean_tag = tag.strip()
+                if clean_tag:
+                    by_tag[clean_tag] = torrent
+
+        new_covered = add_coverage({}, new_ranges) if new_ranges else {}
+        to_delete: list[tuple[dict[str, Any], str]] = []
+        for old in old_downloads:
+            old_hash = str(old.get("info_hash") or "").lower()
+            torrent = by_hash.get(old_hash) if old_hash else None
+            if torrent is None and old.get("qbit_tag"):
+                torrent = by_tag.get(str(old["qbit_tag"]).strip())
+            if torrents is not None and torrent is None:
+                # Already absent from qBittorrent — nothing to delete there.
+                continue
+            state = str(
+                (torrent or {}).get("state")
+                or old.get("qbit_state")
+                or ""
+            )
+            completed = state in JELLYFIN_COMPLETED_STATES
+            old_episodes = old.get("episodes") or []
+            covered = bool(
+                new_ranges
+                and old_episodes
+                and not missing_ranges(old_episodes, new_covered)
+            )
+            if not completed and not covered:
+                continue
+            delete_hash = str((torrent or {}).get("hash") or old_hash or "").lower()
+            if not delete_hash:
+                continue
+            to_delete.append((old, delete_hash))
+        if not to_delete:
+            return
+        hashes = [hash_value for _, hash_value in to_delete]
+        try:
+            await client.delete_torrents(hashes, delete_files=False)
+        except QBittorrentError as exc:
+            self.db.add_event(
+                "error",
+                f"Не удалось удалить старые раздачи из qBittorrent: {exc}",
+                sub_id,
+            )
+            return
+        now = utcnow()
+        for old, _ in to_delete:
+            self.db.update_download(
+                old["id"],
+                {"qbit_state": "replaced", "qbit_updated_at": now},
+            )
+            self.db.add_event(
+                "info",
+                f"Старый торрент удалён из qBittorrent (файлы сохранены): «{old['title']}»",
+                sub_id,
+            )
 
     # ------------------------------------------------------------------
     # Monitoring
@@ -998,6 +1318,8 @@ class MonitorService:
             updated = 0
             newly_completed: set[int] = set()
             for download in downloads:
+                if str(download.get("qbit_state") or "") == "replaced":
+                    continue
                 torrent = None
                 h = (download.get("info_hash") or "").lower()
                 if h:

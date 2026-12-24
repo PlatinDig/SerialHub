@@ -7,6 +7,7 @@ from typing import Any
 
 import httpx
 
+from .localization import localize_genres
 from .settings import SettingsService
 
 logger = logging.getLogger("serialhub.tmdb")
@@ -260,7 +261,9 @@ class TMDBClient:
             next_episode = self._episode_from_tmdb(data.get("next_episode_to_air"))
         last_episode = self._episode_from_tmdb(data.get("last_episode_to_air"))
 
-        genres = [g.get("name") for g in (data.get("genres") or []) if g.get("name")]
+        genres = localize_genres(
+            g.get("name") for g in (data.get("genres") or []) if isinstance(g, dict) and g.get("name")
+        )
         networks = [n.get("name") for n in (data.get("networks") or []) if n.get("name")]
         status = data.get("status") or ""
         base = _card(data)

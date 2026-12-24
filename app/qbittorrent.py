@@ -340,3 +340,26 @@ class QBittorrentClient:
         except QBittorrentError:
             return None
         return torrents[0] if torrents else None
+
+    async def delete_torrents(self, hashes: list[str], *, delete_files: bool = False) -> None:
+        """Remove torrents from qBittorrent.
+
+        By default downloaded files are kept on disk so episodes already
+        imported by Jellyfin are not lost when a subscription gets a newer
+        release.
+        """
+        clean = [str(value).strip().lower() for value in hashes if str(value or "").strip()]
+        if not clean:
+            return
+        response = await self._request(
+            "POST",
+            "/api/v2/torrents/delete",
+            data={
+                "hashes": "|".join(dict.fromkeys(clean)),
+                "deleteFiles": "true" if delete_files else "false",
+            },
+        )
+        if response.status_code not in (200, 204):
+            raise QBittorrentError(
+                f"qBittorrent не смог удалить раздачу (HTTP {response.status_code})."
+            )

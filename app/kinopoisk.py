@@ -8,6 +8,7 @@ from typing import Any
 
 import httpx
 
+from .localization import localize_genres
 from .settings import SettingsService
 
 logger = logging.getLogger("serialhub.kinopoisk")
@@ -577,11 +578,11 @@ class KinopoiskClient:
         next_episode = self._public_episode(future[0]) if future else None
         last_episode = self._public_episode(aired[-1]) if aired else None
 
-        genres = [
+        genres = localize_genres(
             _capitalize(str(genre.get("name")))
             for genre in (data.get("genres") or [])
             if isinstance(genre, dict) and genre.get("name")
-        ]
+        )
         networks_raw = data.get("networks") or {}
         if isinstance(networks_raw, dict):
             network_items = networks_raw.get("items") or []

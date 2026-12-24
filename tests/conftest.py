@@ -89,6 +89,7 @@ class FakeQbit:
     def __init__(self) -> None:
         self.torrents: dict[str, dict[str, Any]] = {}
         self.add_calls: list[dict[str, Any]] = []
+        self.delete_calls: list[dict[str, Any]] = []
         self.down = False
         self.overrides: dict[str, Any] | None = None
         self.version = "v5.0.0"
@@ -145,6 +146,15 @@ class FakeQbit:
             wanted = set(hashes)
             items = [t for t in items if t["hash"] in wanted]
         return items
+
+    async def delete_torrents(self, hashes: list[str], *, delete_files: bool = False) -> None:
+        await self._maybe_delay()
+        if self.down:
+            raise QBittorrentError("Не удалось подключиться к qBittorrent (ConnectError). Проверьте адрес и доступность WebUI.")
+        clean = [str(value).strip().lower() for value in hashes if str(value or "").strip()]
+        self.delete_calls.append({"hashes": list(clean), "delete_files": delete_files})
+        for info_hash in clean:
+            self.torrents.pop(info_hash, None)
 
     async def test_connection(self) -> dict[str, Any]:
         await self._maybe_delay()
@@ -521,6 +531,8 @@ class FakeJellyfin:
         self.test_configs: list[tuple[str, str]] = []
         self.refresh_calls = 0
         self.list_calls = 0
+        self.season_list_calls = 0
+        self.episode_list_calls = 0
         self.update_calls: list[tuple[str, dict[str, Any]]] = []
         self.image_calls: list[tuple[str, str, bytes, str, int | None]] = []
         self.image_downloads: list[str] = []
@@ -538,6 +550,39 @@ class FakeJellyfin:
             "Path": path,
             "Type": "Series",
             "ProviderIds": {},
+            **extra,
+        }
+        self.items.append(item)
+        return item
+
+    def add_season(self, item_id: str, series_id: str, number: int, name: str, **extra: Any) -> dict[str, Any]:
+        item = {
+            "Id": item_id,
+            "ParentId": series_id,
+            "Name": name,
+            "IndexNumber": number,
+            "Type": "Season",
+            **extra,
+        }
+        self.items.append(item)
+        return item
+
+    def add_episode(
+        self,
+        item_id: str,
+        series_id: str,
+        season_number: int,
+        episode_number: int,
+        name: str,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        item = {
+            "Id": item_id,
+            "ParentId": series_id,
+            "Name": name,
+            "ParentIndexNumber": season_number,
+            "IndexNumber": episode_number,
+            "Type": "Episode",
             **extra,
         }
         self.items.append(item)
@@ -655,7 +700,31 @@ def app(
     async def fake_jf_list(self):
         fake_jellyfin._check_down()
         fake_jellyfin.list_calls += 1
-        return copy.deepcopy(fake_jellyfin.items)
+        return copy.deepcopy(
+            [item for item in fake_jellyfin.items if item.get("Type") == "Series"]
+        )
+
+    async def fake_jf_seasons(self, series_id: str):
+        fake_jellyfin._check_down()
+        fake_jellyfin.season_list_calls += 1
+        return copy.deepcopy(
+            [
+                item
+                for item in fake_jellyfin.items
+                if item.get("Type") == "Season" and str(item.get("ParentId")) == str(series_id)
+            ]
+        )
+
+    async def fake_jf_episodes(self, series_id: str):
+        fake_jellyfin._check_down()
+        fake_jellyfin.episode_list_calls += 1
+        return copy.deepcopy(
+            [
+                item
+                for item in fake_jellyfin.items
+                if item.get("Type") == "Episode" and str(item.get("ParentId")) == str(series_id)
+            ]
+        )
 
     async def fake_jf_update(self, item_id: str, fields: dict[str, Any]):
         fake_jellyfin._check_down()
@@ -696,6 +765,8 @@ def app(
     monkeypatch.setattr(JellyfinClient, "test_connection", fake_jf_test)
     monkeypatch.setattr(JellyfinClient, "refresh_library", fake_jf_refresh)
     monkeypatch.setattr(JellyfinClient, "list_series", fake_jf_list)
+    monkeypatch.setattr(JellyfinClient, "list_seasons", fake_jf_seasons)
+    monkeypatch.setattr(JellyfinClient, "list_episodes", fake_jf_episodes)
     monkeypatch.setattr(JellyfinClient, "update_item_metadata", fake_jf_update)
     monkeypatch.setattr(JellyfinClient, "upload_image", fake_jf_upload)
     monkeypatch.setattr(JellyfinClient, "download_image", fake_jf_download)

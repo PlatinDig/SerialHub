@@ -167,7 +167,7 @@ function allDownloads() {
       rows.push({ ...dl, subscription_title: sub.title, subscription_poster: sub.poster_path, subscription_id: sub.id });
     }
   }
-  const rank = { downloading: 0, moving: 0, pending: 1, paused: 2, error: 3, completed: 4, not_found: 5 };
+  const rank = { downloading: 0, moving: 0, pending: 1, paused: 2, error: 3, completed: 4, replaced: 5, not_found: 5 };
   rows.sort((a, b) => {
     const ra = rank[a.status] ?? 9;
     const rb = rank[b.status] ?? 9;

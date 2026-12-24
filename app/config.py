@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "СериалХаб"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.4.1"
 
 QUALITY_VALUES = ("any", "2160p", "1080p", "720p", "sd")
 SECRET_FIELDS = ("qbittorrent_password", "qbittorrent_api_key", "tmdb_api_key", "kinopoisk_api_key", "prowlarr_api_key", "jellyfin_api_key")

@@ -1,7 +1,7 @@
 /* СериалХаб — экран «Настройки» */
 
-import { api, esc, icon, setLoading, toast } from "./core.js";
-import { on, refreshSettings, refreshStatus, state, updateChrome } from "./store.js";
+import { api, esc, icon, setLoading, toast } from "./core.js?v=1.4.1";
+import { on, refreshSettings, refreshStatus, state, updateChrome } from "./store.js?v=1.4.1";
 
 export function registerSettings(register) {
   register("settings", {

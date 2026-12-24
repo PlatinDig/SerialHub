@@ -373,8 +373,12 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
         headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
         if path not in _DOCS_PATHS and not path.startswith("/docs/"):
             headers.setdefault("Content-Security-Policy", CONTENT_SECURITY_POLICY)
-        if path.startswith("/api/"):
+        if path.startswith("/api/") or path in {"/", "/index.html"}:
             headers.setdefault("Cache-Control", "no-store")
+        elif path.startswith("/static/"):
+            # Revalidate assets every time: without this browsers keep serving
+            # old CSS/JS after a Docker image update (broken posters, stale UI).
+            headers.setdefault("Cache-Control", "no-cache, must-revalidate")
         if env.cookie_secure or request.url.scheme == "https":
             headers.setdefault("Strict-Transport-Security", "max-age=15552000")
         return response

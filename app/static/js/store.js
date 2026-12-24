@@ -1,6 +1,6 @@
 /* СериалХаб — общее состояние клиента и синхронизация с сервером */
 
-import { api, esc } from "./core.js";
+import { api, esc } from "./core.js?v=1.4.1";
 
 export const state = {
   status: null,

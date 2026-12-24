@@ -1,6 +1,6 @@
 /* СериалХаб — точка входа: роутер, опрос состояния, каркас */
 
-import { api, esc, hydrateIcons, icon, hasOpenModal, toast } from "./core.js";
+import { api, esc, hydrateIcons, icon, hasOpenModal, toast } from "./core.js?v=1.4.1";
 import {
   emit,
   refreshSettings,
@@ -10,12 +10,12 @@ import {
   runCheckAll,
   state,
   updateChrome,
-} from "./store.js";
-import { registerOverview } from "./overview.js";
-import { registerCatalogViews } from "./catalog.js";
-import { registerSubscriptions } from "./subscriptions.js";
-import { registerJournal } from "./journal.js";
-import { registerSettings } from "./settings.js";
+} from "./store.js?v=1.4.1";
+import { registerOverview } from "./overview.js?v=1.4.1";
+import { registerCatalogViews } from "./catalog.js?v=1.4.1";
+import { registerSubscriptions } from "./subscriptions.js?v=1.4.1";
+import { registerJournal } from "./journal.js?v=1.4.1";
+import { registerSettings } from "./settings.js?v=1.4.1";
 
 const routes = new Map();
 

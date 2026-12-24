@@ -14,8 +14,8 @@ import {
   icon,
   posterUrl,
   relativeTime,
-} from "./core.js";
-import { emit, on, refreshStats, refreshSubscriptions, state } from "./store.js";
+} from "./core.js?v=1.4.1";
+import { emit, on, refreshStats, refreshSubscriptions, state } from "./store.js?v=1.4.1";
 
 export function registerOverview(register) {
   register("overview", {

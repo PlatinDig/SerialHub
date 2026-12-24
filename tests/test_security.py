@@ -42,6 +42,10 @@ def test_security_headers_on_ui_and_api(client):
 
     api = client.get("/api/health")
     assert api.headers.get("cache-control") == "no-store"
+    index = client.get("/")
+    assert index.headers.get("cache-control") == "no-store"
+    asset = client.get("/static/css/views.css")
+    assert asset.headers.get("cache-control") == "no-cache, must-revalidate"
 
 
 def test_docker_image_and_compose_hardening():

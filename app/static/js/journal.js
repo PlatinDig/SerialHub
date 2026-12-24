@@ -1,8 +1,8 @@
 /* СериалХаб — экран «Журнал» */
 
-import { api, esc, eventMeta, icon, setLoading, toast } from "./core.js?v=1.4.1";
-import { on } from "./store.js?v=1.4.1";
-import { journalListHtml } from "./overview.js?v=1.4.1";
+import { api, esc, eventMeta, icon, setLoading, toast } from "./core.js?v=1.4.2";
+import { on } from "./store.js?v=1.4.2";
+import { journalListHtml } from "./overview.js?v=1.4.2";
 
 export function registerJournal(register) {
   register("journal", {

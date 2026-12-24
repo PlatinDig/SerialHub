@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 from typing import Any
@@ -187,6 +188,27 @@ async def test_jellyfin_client_http_protocol(tmp_path):
             assert request.method == "POST"
             return httpx.Response(204)
         if request.url.path == "/Items":
+            if request.method == "GET" and request.url.params.get("Ids") == "item-1":
+                return httpx.Response(
+                    200,
+                    json={
+                        "Items": [
+                            {
+                                "Id": "item-1",
+                                "Name": "Мажор",
+                                "Path": "/downloads/Мажор",
+                                "ProductionYear": 2020,
+                                "Overview": "Старое описание",
+                                "Genres": ["Drama"],
+                                "Tags": ["existing-tag"],
+                                "ProviderIds": {"Imdb": "tt123"},
+                                "LockData": False,
+                                "Status": "Continuing",
+                                "People": [{"Name": "Актёр"}],
+                            }
+                        ]
+                    },
+                )
             kind = request.url.params.get("IncludeItemTypes")
             if kind == "Season":
                 return httpx.Response(
@@ -213,6 +235,10 @@ async def test_jellyfin_client_http_protocol(tmp_path):
             )
         if request.url.path == "/Items/item-1":
             assert request.method == "POST"
+            payload = json.loads(request.content)
+            # Jellyfin rejects partial DTOs with 500 when Tags/ProviderIds are absent.
+            if not isinstance(payload.get("Tags"), list) or not isinstance(payload.get("ProviderIds"), dict):
+                return httpx.Response(500)
             return httpx.Response(204)
         if request.url.path == "/Items/item-1/Images/Primary":
             assert request.method == "POST"
@@ -248,9 +274,21 @@ async def test_jellyfin_client_http_protocol(tmp_path):
     )
     assert season_call["query"]["ParentId"] == "item-1"
 
-    await client.update_item_metadata("item-1", {"Name": "Мажор", "ProductionYear": 2026})
+    await client.update_item_metadata(
+        "item-1",
+        {"Name": "Мажор", "ProductionYear": 2026, "ProviderIds": {"Tmdb": "200"}},
+    )
     update_call = next(call for call in calls if call["path"] == "/Items/item-1")
-    assert update_call["body"] == b'{"Name":"\xd0\x9c\xd0\xb0\xd0\xb6\xd0\xbe\xd1\x80","ProductionYear":2026}'
+    update_payload = json.loads(update_call["body"])
+    assert update_payload["Name"] == "Мажор"
+    assert update_payload["ProductionYear"] == 2026
+    # Existing metadata is preserved instead of being wiped by a partial DTO.
+    assert update_payload["Overview"] == "Старое описание"
+    assert update_payload["Genres"] == ["Drama"]
+    assert update_payload["Status"] == "Continuing"
+    assert update_payload["Tags"] == ["existing-tag"]
+    assert update_payload["ProviderIds"] == {"Imdb": "tt123", "Tmdb": "200"}
+    assert "People" not in update_payload
 
     await client.upload_image("item-1", "Primary", b"jpeg-data", "image/jpeg")
     await client.upload_image("item-1", "Backdrop", b"jpeg-data", "image/jpeg", index=0)

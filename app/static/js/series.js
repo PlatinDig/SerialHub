@@ -15,9 +15,9 @@ import {
   qualityBadge,
   safeHttpUrl,
   toast,
-} from "./core.js?v=1.4.1";
-import { emit, refreshSubscriptions, state } from "./store.js?v=1.4.1";
-import { openSubscribeModal } from "./subscribe.js?v=1.4.1";
+} from "./core.js?v=1.4.2";
+import { emit, refreshSubscriptions, state } from "./store.js?v=1.4.2";
+import { openSubscribeModal } from "./subscribe.js?v=1.4.2";
 
 function localToday() {
   const d = new Date();

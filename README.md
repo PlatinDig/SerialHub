@@ -53,7 +53,7 @@ docker run -d --name serialhub --restart unless-stopped \
   platondig/serialhub:latest
 ```
 
-Теги образа: `1.4.1`, `latest`. Обновление: `docker compose pull && docker compose up -d`
+Теги образа: `1.4.2`, `latest`. Обновление: `docker compose pull && docker compose up -d`
 (или `docker pull platondig/serialhub:latest` и пересоздать контейнер).
 
 Откройте <http://localhost:8088>. База данных хранится в `./data/serialhub.db`.

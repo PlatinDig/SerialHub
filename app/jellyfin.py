@@ -400,8 +400,86 @@ class JellyfinClient:
             error_message="Jellyfin вернул некорректный список серий.",
         )
 
+    async def get_item(self, item_id: str) -> dict[str, Any]:
+        """Load the current Jellyfin item DTO.
+
+        Jellyfin's POST /Items/{id} replaces the whole DTO and crashes (500)
+        when Tags or ProviderIds are missing, so updates must merge into the
+        current object. /Items?Ids=... works with an API key (unlike
+        /Items/{id}, which expects a user context).
+        """
+        response = await self._request(
+            "GET",
+            "/Items",
+            params={
+                "Ids": str(item_id),
+                "Recursive": "true",
+                "Fields": "Path,ProviderIds,ProductionYear,Overview,OriginalTitle,Genres,Tags,SortName,DateCreated",
+                "EnableImages": "false",
+                "EnableUserData": "false",
+            },
+        )
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise JellyfinError("Jellyfin вернул некорректные данные элемента.") from exc
+        items = data.get("Items") if isinstance(data, dict) else None
+        for item in items or []:
+            if isinstance(item, dict) and str(item.get("Id") or item.get("id") or "") == str(item_id):
+                return item
+        if isinstance(items, list) and len(items) == 1 and isinstance(items[0], dict):
+            return items[0]
+        raise JellyfinError("Jellyfin не вернул данные элемента для обновления.")
+
     async def update_item_metadata(self, item_id: str, fields: dict[str, Any]) -> None:
-        await self._request("POST", f"/Items/{quote(str(item_id), safe='')}", json=fields)
+        current = await self.get_item(item_id)
+        payload = dict(current)
+        # These collections are only touched by Jellyfin when non-null. Do not
+        # echo them back so existing people/studios/taglines stay untouched.
+        for key in (
+            "People",
+            "Studios",
+            "Taglines",
+            "ProductionLocations",
+            "AlbumArtists",
+            "ArtistItems",
+        ):
+            payload.pop(key, None)
+        # Empty lock/day lists would otherwise overwrite existing values.
+        for key in ("LockedFields", "AirDays"):
+            if payload.get(key) in (None, []):
+                payload.pop(key, None)
+
+        patch = dict(fields)
+        patch_provider_ids = patch.pop("ProviderIds", None)
+        existing_provider_ids = payload.get("ProviderIds")
+        merged_provider_ids: dict[str, str] = {}
+        if isinstance(existing_provider_ids, dict):
+            merged_provider_ids.update(
+                {
+                    str(key): str(value)
+                    for key, value in existing_provider_ids.items()
+                    if value is not None and str(value) != ""
+                }
+            )
+        if isinstance(patch_provider_ids, dict):
+            merged_provider_ids.update(
+                {
+                    str(key): str(value)
+                    for key, value in patch_provider_ids.items()
+                    if value is not None and str(value) != ""
+                }
+            )
+        payload.update(patch)
+        payload["ProviderIds"] = merged_provider_ids
+
+        tags = payload.get("Tags")
+        if isinstance(tags, list):
+            payload["Tags"] = [str(tag) for tag in tags if tag is not None]
+        else:
+            payload["Tags"] = []
+
+        await self._request("POST", f"/Items/{quote(str(item_id), safe='')}", json=payload)
 
     async def upload_image(
         self,

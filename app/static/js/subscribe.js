@@ -11,8 +11,8 @@ import {
   qualityBadge,
   setLoading,
   toast,
-} from "./core.js?v=1.4.1";
-import { emit, refreshSettings, refreshStats, refreshStatus, refreshSubscriptions, state } from "./store.js?v=1.4.1";
+} from "./core.js?v=1.4.2";
+import { emit, refreshSettings, refreshStats, refreshStatus, refreshSubscriptions, state } from "./store.js?v=1.4.2";
 
 const QUALITY_CHOICES = [
   { value: "any", label: "Любое" },

@@ -347,3 +347,107 @@ def test_kinopoisk_undated_next_episode_in_subscription_and_stats(client, fake_k
     assert upcoming["episode_number"] == 2
     assert upcoming["air_date"] is None
 
+
+def test_monitor_keeps_known_future_air_date_when_refresh_is_undated(client, fake_kinopoisk):
+    enable_kinopoisk(client)
+    data = build_kp_series(5401330, "Праздники", seasons=((3, 4),))
+    fake_kinopoisk.series[5401330] = data
+    future = data["next_episode_to_air"]["air_date"]
+    assert future
+
+    r = subscribe(client, title="Праздники", kinopoisk_id=5401330)
+    assert r.status_code == 201
+    sub_id = r.json()["subscription"]["id"]
+    assert r.json()["subscription"]["next_episode"]["air_date"] == future
+
+    # Provider refresh temporarily returns the same episode without a date.
+    data["next_episode_to_air"] = {
+        "season_number": 1,
+        "episode_number": 2,
+        "name": "Серия 2",
+        "air_date": None,
+        "overview": "",
+    }
+    r = client.post(f"/api/subscriptions/{sub_id}/check")
+    assert r.status_code == 200
+    sub = r.json()["subscription"]
+    assert sub["metadata"]["next_episode_to_air"]["air_date"] == future
+    assert sub["next_episode"]["air_date"] == future
+
+    # A completely empty refresh also keeps the known date.
+    data["next_episode_to_air"] = None
+    r = client.post(f"/api/subscriptions/{sub_id}/check")
+    assert r.status_code == 200
+    sub = r.json()["subscription"]
+    assert sub["metadata"]["next_episode_to_air"]["air_date"] == future
+    assert sub["next_episode"]["air_date"] == future
+
+
+def test_monitor_metadata_merge_preserves_dates_and_episode_details(
+    client, fake_kinopoisk, monkeypatch
+):
+    enable_kinopoisk(client)
+    data = build_kp_series(5401330, "Праздники", seasons=((4, 4),))
+    fake_kinopoisk.series[5401330] = data
+    episode = data["seasons"][0]["episodes"][-1]
+    next_episode = data["seasons"][0]["episodes"][1]
+    future = episode["air_date"]
+    next_date = next_episode["air_date"]
+    assert future and next_date
+    original_last = data["last_episode_to_air"]
+
+    r = subscribe(client, title="Праздники", kinopoisk_id=5401330)
+    assert r.status_code == 201
+    sub_id = r.json()["subscription"]["id"]
+    seasons = r.json()["subscription"]["metadata"]["seasons"]
+    assert seasons[0]["episodes"][-1]["air_date"] == future
+
+    # A partial provider response must not erase known dates or episode metadata.
+    def partial_refresh(kp_id: int):
+        return {
+            "next_episode_to_air": {
+                "season_number": 1,
+                "episode_number": 2,
+                "name": "Серия 2",
+                "air_date": None,
+                "overview": "",
+            },
+            "last_episode_to_air": original_last,
+            "status": "completed",
+            "status_label": "Завершён",
+            "season_episode_counts": {"1": 0},
+            "season_episode_airdates": {
+                "1": [None, None, None, None],
+            },
+            "seasons": [
+                {
+                    "season_number": 1,
+                    "name": "Сезон 1",
+                    "episode_count": 0,
+                    "overview": "",
+                    "poster_path": None,
+                    "episodes": [
+                        {
+                            "episode_number": number,
+                            "name": "",
+                            "air_date": None,
+                            "overview": "",
+                        }
+                        for number in range(1, 5)
+                    ],
+                }
+            ],
+        }
+
+    monkeypatch.setattr(fake_kinopoisk, "refresh_sync", partial_refresh)
+    r = client.post(f"/api/subscriptions/{sub_id}/check")
+    assert r.status_code == 200
+    sub = r.json()["subscription"]
+    airdates = sub["metadata"]["season_episode_airdates"]["1"]
+    assert airdates[-1] == future
+    assert sub["metadata"]["season_episode_counts"]["1"] == 4
+    episodes = sub["metadata"]["seasons"][0]["episodes"]
+    assert episodes[-1]["air_date"] == future
+    assert episodes[0]["name"] == "Серия 1"
+    assert sub["next_episode"]["episode_number"] == 2
+    assert sub["next_episode"]["air_date"] == next_date

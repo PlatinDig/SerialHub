@@ -258,10 +258,19 @@ class TMDBClient:
                 }
             )
 
+        top_next = self._episode_from_tmdb(data.get("next_episode_to_air"))
+        top_last = self._episode_from_tmdb(data.get("last_episode_to_air"))
+        # The season endpoint may omit air dates for upcoming episodes while
+        # /tv/{id} still knows next_episode_to_air — merge it so the known date
+        # wins over an undated season entry.
+        if top_next:
+            all_episodes.append(top_next)
+        if top_last:
+            all_episodes.append(top_last)
         next_episode = pick_next_episode(all_episodes, today=date.today())
         if next_episode is None:
-            next_episode = self._episode_from_tmdb(data.get("next_episode_to_air"))
-        last_episode = self._episode_from_tmdb(data.get("last_episode_to_air"))
+            next_episode = top_next
+        last_episode = top_last
 
         genres = localize_genres(
             g.get("name") for g in (data.get("genres") or []) if isinstance(g, dict) and g.get("name")

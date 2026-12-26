@@ -94,36 +94,33 @@ def pick_next_episode(
     dated_future = [
         ep for ep in all_episodes if ep.get("air_date") and ep["air_date"] >= today_iso
     ]
+    # A known future air date is always more useful than an undated episode:
+    # providers often leave dates of already-aired episodes empty, and picking
+    # the earliest undated episode would hide the real date of the next one.
+    if dated_future:
+        return _public_episode(
+            min(dated_future, key=lambda ep: (ep["air_date"], _episode_key(ep)))
+        )
+
     past = [ep for ep in all_episodes if ep.get("air_date") and ep["air_date"] < today_iso]
-    if not dated_future and not past:
-        return None
-
-    anchor = max(past, key=lambda ep: (ep["air_date"], _episode_key(ep))) if past else None
-    anchor_key = _episode_key(anchor) if anchor else None
-    if anchor_key is None:
-        # The series has not premiered yet: both dated and undated episodes
-        # that are already known may be in the future.
+    if not past:
+        # The series has not premiered yet and has no dates at all: show the
+        # first known episode instead of nothing.
         undated = [ep for ep in all_episodes if not ep.get("air_date")]
-    else:
-        undated = [
-            ep
-            for ep in all_episodes
-            if not ep.get("air_date") and _episode_key(ep) > anchor_key
-        ]
+        if not undated:
+            return None
+        return _public_episode(min(undated, key=_episode_key))
 
-    earliest_dated = (
-        min(dated_future, key=lambda ep: (ep["air_date"], _episode_key(ep)))
-        if dated_future
-        else None
-    )
-    earliest_undated = min(undated, key=_episode_key) if undated else None
-    if earliest_undated is not None:
-        if earliest_dated is not None and _episode_key(earliest_dated) < _episode_key(earliest_undated):
-            return _public_episode(earliest_dated)
-        return _public_episode(earliest_undated)
-    if earliest_dated is not None:
-        return _public_episode(earliest_dated)
-    return None
+    anchor = max(past, key=lambda ep: (ep["air_date"], _episode_key(ep)))
+    anchor_key = _episode_key(anchor)
+    undated = [
+        ep
+        for ep in all_episodes
+        if not ep.get("air_date") and _episode_key(ep) > anchor_key
+    ]
+    if not undated:
+        return None
+    return _public_episode(min(undated, key=_episode_key))
 
 
 def episodes_from_metadata(metadata: dict[str, Any] | None) -> list[dict[str, Any]]:
@@ -202,6 +199,7 @@ def next_episode_from_metadata(
     day_iso = day.isoformat()
 
     stored = meta.get("next_episode_to_air")
+    stored_episode: dict[str, Any] | None = None
     if isinstance(stored, dict):
         air_date = _clean_date(stored.get("air_date"))
         if air_date is None or air_date >= day_iso:
@@ -213,6 +211,11 @@ def next_episode_from_metadata(
                 "overview": stored.get("overview"),
             }
             if _episode_key(raw)[0] >= 1 and _episode_key(raw)[1] >= 1:
-                return _public_episode(raw)
+                stored_episode = _public_episode(raw)
 
-    return pick_next_episode(episodes_from_metadata(meta), today=day)
+    if stored_episode is not None and stored_episode.get("air_date"):
+        return stored_episode
+    picked = pick_next_episode(episodes_from_metadata(meta), today=day)
+    if picked is not None:
+        return picked
+    return stored_episode

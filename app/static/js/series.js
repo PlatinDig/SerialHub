@@ -15,9 +15,9 @@ import {
   qualityBadge,
   safeHttpUrl,
   toast,
-} from "./core.js?v=1.4.3";
-import { emit, refreshSubscriptions, state } from "./store.js?v=1.4.3";
-import { openSubscribeModal } from "./subscribe.js?v=1.4.3";
+} from "./core.js?v=1.4.4";
+import { emit, refreshSubscriptions, state } from "./store.js?v=1.4.4";
+import { openSubscribeModal } from "./subscribe.js?v=1.4.4";
 
 function localToday() {
   const d = new Date();
@@ -48,7 +48,7 @@ function trackedSubFor(source, seriesId) {
 
 function episodeItemHtml(ep, today) {
   const future = Boolean(ep.air_date && ep.air_date > today);
-  const dateLabel = ep.air_date ? formatDate(ep.air_date, { short: true }) : "дата неизвестна";
+  const dateLabel = ep.air_date ? formatDate(ep.air_date, { short: true }) : "дата уточняется";
   return `
     <div class="episode-item ${future ? "is-future" : "is-aired"}">
       <div class="episode-top"><span>Серия ${esc(ep.episode_number)}</span><span>${esc(dateLabel)}</span></div>

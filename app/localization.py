@@ -109,6 +109,7 @@ def compact_seasons(details: dict[str, Any] | None) -> list[dict[str, Any]]:
                 {
                     "episode_number": ep_number,
                     "name": str(ep.get("name") or ""),
+                    "air_date": ep.get("air_date"),
                     "overview": str(ep.get("overview") or ""),
                 }
             )

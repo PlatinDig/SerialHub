@@ -6,7 +6,7 @@ import logging
 import time
 import uuid
 from contextlib import suppress
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from .config import QUALITY_VALUES
@@ -103,6 +103,126 @@ def _parse_iso(value: str | None) -> datetime | None:
 def _is_bad_release(title: str) -> bool:
     low = title.lower()
     return any(word in low for word in ("трейлер", "trailer", "тизер", "teaser"))
+
+
+def _int_or_none(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _merge_episode_lists(
+    old_episodes: Any,
+    new_episodes: Any,
+) -> list[dict[str, Any]]:
+    """Merge episode lists without dropping known air dates or descriptions."""
+    merged: dict[int, dict[str, Any]] = {}
+    for source in (old_episodes or [], new_episodes or []):
+        if not isinstance(source, list):
+            continue
+        for raw in source:
+            if not isinstance(raw, dict):
+                continue
+            number = _int_or_none(raw.get("episode_number") or raw.get("number"))
+            if number is None or number < 1:
+                continue
+            entry = merged.setdefault(
+                number,
+                {
+                    "episode_number": number,
+                    "name": "",
+                    "air_date": None,
+                    "overview": "",
+                },
+            )
+            for key in ("name", "overview"):
+                value = str(raw.get(key) or "").strip()
+                if value:
+                    entry[key] = value
+            air_date = raw.get("air_date")
+            if air_date:
+                entry["air_date"] = str(air_date)
+    return [merged[number] for number in sorted(merged)]
+
+
+def _merge_seasons_metadata(old_seasons: Any, new_seasons: Any) -> list[dict[str, Any]]:
+    """Merge fresh season metadata into stored metadata, keeping details on partial data."""
+    old_by_number: dict[int, dict[str, Any]] = {}
+    if isinstance(old_seasons, list):
+        for raw in old_seasons:
+            if not isinstance(raw, dict):
+                continue
+            number = _int_or_none(raw.get("season_number"))
+            if number is not None and number >= 1:
+                old_by_number[number] = raw
+
+    merged: list[dict[str, Any]] = []
+    if isinstance(new_seasons, list):
+        for raw in new_seasons:
+            if not isinstance(raw, dict):
+                continue
+            number = _int_or_none(raw.get("season_number"))
+            if number is None or number < 1:
+                continue
+            old = old_by_number.pop(number, None)
+            entry = copy.deepcopy(old) if isinstance(old, dict) else {}
+            entry["season_number"] = number
+            for key in ("name", "poster_path", "overview"):
+                value = raw.get(key)
+                if value not in (None, "", []):
+                    entry[key] = value
+            entry.setdefault("name", "")
+            entry.setdefault("poster_path", None)
+            entry.setdefault("overview", "")
+            episodes = _merge_episode_lists(entry.get("episodes"), raw.get("episodes"))
+            entry["episodes"] = episodes
+            count = max(
+                _int_or_none(entry.get("episode_count")) or 0,
+                _int_or_none(raw.get("episode_count")) or 0,
+                len(episodes),
+            )
+            entry["episode_count"] = count
+            merged.append(entry)
+    for number in sorted(old_by_number):
+        merged.append(copy.deepcopy(old_by_number[number]))
+    merged.sort(key=lambda item: int(item.get("season_number") or 0))
+    return merged
+
+
+def _merge_next_episode(
+    old_next: Any,
+    new_next: Any,
+    today_iso: str,
+) -> dict[str, Any] | None:
+    """Choose the most informative next-episode record.
+
+    A provider refresh that temporarily returns no episode or an undated one
+    must not wipe a known future air date already stored for the subscription.
+    """
+    def valid(raw: Any) -> bool:
+        return (
+            isinstance(raw, dict)
+            and bool(raw.get("season_number"))
+            and bool(raw.get("episode_number"))
+        )
+
+    def dated_future(raw: Any) -> bool:
+        return bool(
+            valid(raw)
+            and raw.get("air_date")
+            and str(raw["air_date"]) >= today_iso
+        )
+
+    if dated_future(new_next):
+        return copy.deepcopy(new_next)
+    if dated_future(old_next):
+        return copy.deepcopy(old_next)
+    if valid(new_next):
+        return copy.deepcopy(new_next)
+    return None
 
 
 class MonitorService:
@@ -1038,23 +1158,46 @@ class MonitorService:
                 logger.info("Metadata refresh failed for %s: %s", title, exc.message)
             if air:
                 meta = copy.deepcopy(sub.get("metadata") or {})
-                meta["next_episode_to_air"] = air.get("next_episode_to_air")
+                today_iso = date.today().isoformat()
+                meta["next_episode_to_air"] = _merge_next_episode(
+                    meta.get("next_episode_to_air"),
+                    air.get("next_episode_to_air"),
+                    today_iso,
+                )
                 last = air.get("last_episode_to_air")
                 meta["last_episode_to_air"] = last or meta.get("last_episode_to_air")
                 meta["status_label"] = air.get("status_label") or meta.get("status_label")
                 air_counts = air.get("season_episode_counts")
                 if isinstance(air_counts, dict) and air_counts:
                     counts = dict(meta.get("season_episode_counts") or {})
-                    counts.update(copy.deepcopy(air_counts))
+                    for season_key, value in air_counts.items():
+                        number = _int_or_none(value)
+                        if number is None or number < 0:
+                            number = 0
+                        previous = _int_or_none(counts.get(season_key)) or 0
+                        if number > 0 or season_key not in counts:
+                            counts[season_key] = max(previous, number)
                     meta["season_episode_counts"] = counts
                 air_dates = air.get("season_episode_airdates")
                 if isinstance(air_dates, dict) and air_dates:
                     airdates = dict(meta.get("season_episode_airdates") or {})
-                    airdates.update(copy.deepcopy(air_dates))
+                    for season_key, values in air_dates.items():
+                        if not isinstance(values, list) or not values:
+                            # A failed/empty season response must not erase dates.
+                            continue
+                        dates = list(airdates.get(season_key) or [])
+                        if len(dates) < len(values):
+                            dates.extend([None] * (len(values) - len(dates)))
+                        for index, value in enumerate(values):
+                            if value:
+                                dates[index] = value
+                        airdates[season_key] = dates
                     meta["season_episode_airdates"] = airdates
                 air_seasons = air.get("seasons")
                 if isinstance(air_seasons, list) and air_seasons:
-                    meta["seasons"] = copy.deepcopy(air_seasons)
+                    meta["seasons"] = _merge_seasons_metadata(
+                        meta.get("seasons"), air_seasons
+                    )
                 # Keep the aired-episode map fresh so full-season packs are
                 # expanded to the number of episodes that have really aired.
                 if last and last.get("season_number") is not None and last.get("episode_number"):

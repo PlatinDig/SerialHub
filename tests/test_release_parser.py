@@ -36,6 +36,8 @@ TODAY = date(2026, 12, 22)
         ("Мажор [S05] (2026) WEBRip 1080p от ExKinoRay", [], [5], None),
         ("Мажор [S05] (2026) WEBRip-HEVC 2160p от ExKinoRay | 4K | SDR", [], [5], None),
         ("Мажор [S01-04] (2014-2022) WEB-DL 1080p, WEBRip 1080p", [], [1, 2, 3, 4], None),
+        ("Праздники [00-04x01-72 из 76] (2023-2026) WEB-DL 1080p от ExKinoRay", [], [1, 2, 3, 4], 76),
+        ("Мажор [S01-04x01-72 из 76] (2014-2026) WEB-DL 1080p", [], [1, 2, 3, 4], 76),
         ("Химкинские ведьмы [02x01-10 из 17] (2026) WEBRip 1080p от Files-x", [[2, 1, 10]], [], 17),
         ("По следу огня [01-04 из 04] (2026) WEB-DLRip", [[1, 1, 4]], [], 4),
         ("Хирург [S02E01-08] (2026) WEB-DL 1080p", [[2, 1, 8]], [], None),
@@ -206,3 +208,13 @@ def test_resolve_multi_season_pack_and_fallback():
 
     # Without metadata every full season expands to the safety fallback.
     assert resolve_release_ranges(parsed, {}, today=TODAY) == [[s, 1, FALLBACK_EPISODES_PER_SEASON] for s in (1, 2, 3, 4)]
+
+
+def test_multi_season_cumulative_pack_is_not_misread_as_last_season():
+    parsed = parse_release(
+        "Праздники [00-04x01-72 из 76] (2023-2026) WEB-DL 1080p от ExKinoRay"
+    )
+    assert parsed.ranges == []
+    assert parsed.full_seasons == [1, 2, 3, 4]
+    assert parsed.seasons == [1, 2, 3, 4]
+    assert parsed.total_hint == 76

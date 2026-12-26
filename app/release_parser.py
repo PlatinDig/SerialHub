@@ -39,6 +39,13 @@ _SEASON_X_RE = re.compile(
     r"(?<!\d)(\d{1,2})\s*[xх]\s*(\d{1,3})(?:\s*[-–—]\s*(\d{1,3}))?(?:\s*из\s*(\d{1,3}))?",
     re.IGNORECASE,
 )
+# Multi-season packs with cumulative episode numbering on Rutor:
+# «[00-04x01-72 из 76]» means seasons 0–4 combined, not season 4 alone.
+_SEASON_RANGE_X_RE = re.compile(
+    r"\bS?(\d{1,2})\s*[-–—]\s*S?(\d{1,2})\s*[xх]\s*(\d{1,3})"
+    r"(?:\s*[-–—]\s*(\d{1,3}))?(?:\s*из\s*(\d{1,3}))?",
+    re.IGNORECASE,
+)
 _SXXEYY_RE = re.compile(
     r"\bS(\d{1,2})\s*[.\-_ ]?\s*E(\d{1,3})(?:\s*[-–—]\s*E?(\d{1,3}))?",
     re.IGNORECASE,
@@ -202,6 +209,16 @@ def parse_release(title: str) -> ParsedRelease:
         rng = _range(season, int(m.group(2)), int(m.group(3)) if m.group(3) else None)
         if rng:
             return ParsedRelease(ranges=[rng])
+
+    # 1a-bis. Multi-season pack with a leading season range: 00-04x01-72 из 76.
+    # Episode numbers in such packs span all seasons, so expand the pack into
+    # full seasons and let metadata decide how many episodes have aired.
+    m = _SEASON_RANGE_X_RE.search(text)
+    if m:
+        seasons = _expand_seasons(int(m.group(1)), int(m.group(2)))
+        if seasons:
+            hint = int(m.group(5)) if m.group(5) else None
+            return ParsedRelease(full_seasons=seasons, total_hint=hint)
 
     # 1b. 02x01-10 из 17 / 07х01-20
     m = _SEASON_X_RE.search(text)

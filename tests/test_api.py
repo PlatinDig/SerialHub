@@ -27,7 +27,7 @@ def manual_payload(release, **extra):
 def test_health_status_and_static(client):
     r = client.get("/api/health")
     assert r.status_code == 200
-    assert r.json() == {"status": "ok", "app": "СериалХаб", "version": "1.4.3"}
+    assert r.json() == {"status": "ok", "app": "СериалХаб", "version": "1.4.4"}
     assert r.headers["x-content-type-options"] == "nosniff"
     assert r.headers["cache-control"] == "no-store"
 
@@ -678,6 +678,49 @@ def test_auto_subscription_rejects_bad_candidates(client, fake_providers):
     assert r.status_code == 201
     grabbed_ids = [g["release_id"] for g in r.json()["check"]["grabbed"]]
     assert grabbed_ids == ["rutor:8"]  # the 720p release for season 2 is valid for "any"
+
+
+def test_multi_season_pack_is_not_grabbed_for_single_season_subscription(
+    client, fake_providers, fake_tmdb
+):
+    full_pack = make_release(
+        2,
+        "Мажор [00-02x01-24 из 30] (2014-2026) WEB-DL 1080p",
+        seeders=500,
+    )
+    fake_providers.releases = [
+        make_release(1, "Мажор [S02] (2026) WEB-DL 1080p", seeders=20),
+        full_pack,
+    ]
+    r = subscribe(client, title="Мажор", tmdb_id=200)
+    assert r.status_code == 201
+    body = r.json()
+    assert [g["title"] for g in body["check"]["grabbed"]] == [
+        "Мажор [S02] (2026) WEB-DL 1080p"
+    ]
+    sub_id = body["subscription"]["id"]
+    assert body["subscription"]["seasons"] == [2]
+    assert set(body["subscription"]["covered"]) == {"2"}
+
+    # A new episode aired: the monitor must keep choosing the season 2 release
+    # instead of a multi-season pack with cumulative numbering.
+    fake_tmdb.air_episode(200, 2, 5)
+    fake_providers.releases.append(
+        make_release(3, "Мажор [S02E05] (2026) WEB-DL 1080p", seeders=15)
+    )
+    r = client.post(f"/api/subscriptions/{sub_id}/check")
+    assert r.status_code == 200
+    check = r.json()["check"]
+    assert [g["title"] for g in check["grabbed"]] == [
+        "Мажор [S02E05] (2026) WEB-DL 1080p"
+    ]
+    assert set(r.json()["subscription"]["covered"]) == {"2"}
+
+    # If only the multi-season pack is available, nothing is downloaded.
+    fake_providers.releases = [full_pack]
+    r = client.post(f"/api/subscriptions/{sub_id}/check")
+    assert r.status_code == 200
+    assert r.json()["check"]["grabbed"] == []
 
 
 def test_max_grabs_per_check(client, fake_providers, fake_qbit):

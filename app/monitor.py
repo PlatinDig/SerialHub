@@ -18,6 +18,7 @@ from .release_parser import (
     format_ranges,
     missing_ranges,
     normalize_text,
+    parse_release,
     release_matches,
     resolve_release_ranges,
 )
@@ -223,6 +224,33 @@ def _merge_next_episode(
     if valid(new_next):
         return copy.deepcopy(new_next)
     return None
+
+
+def _is_legacy_multi_season_download(download: dict[str, Any]) -> bool:
+    """Detect a multi-season pack that old versions stored as a single season.
+
+    For example «Праздники [00-04x01-72 из 76]» used to be parsed as S04E01-72
+    and marked season 4 episodes 1–72 as covered.  Such a download cannot be
+    trusted for coverage: its stored episode list covers one season while the
+    release itself spans several seasons.
+    """
+    episodes = download.get("episodes") or []
+    if not isinstance(episodes, list) or not episodes:
+        return False
+    parsed = parse_release(str(download.get("title") or ""))
+    if len(parsed.full_seasons) < 2 or parsed.ranges:
+        return False
+    stored_seasons: set[int] = set()
+    for item in episodes:
+        if not isinstance(item, (list, tuple)) or len(item) < 3:
+            continue
+        try:
+            stored_seasons.add(int(item[0]))
+        except (TypeError, ValueError):
+            continue
+    if len(stored_seasons) != 1:
+        return False
+    return stored_seasons.issubset(set(parsed.seasons))
 
 
 class MonitorService:
@@ -776,6 +804,48 @@ class MonitorService:
     # Creation / subscription management
     # ------------------------------------------------------------------
 
+    def _repair_legacy_coverage(self, sub: dict[str, Any]) -> bool:
+        """Rebuild covered episodes if a legacy multi-season pack polluted it."""
+        sub_id = int(sub["id"])
+        downloads = self.db.list_downloads(sub_id)
+        legacy_ids = {
+            int(download["id"])
+            for download in downloads
+            if _is_legacy_multi_season_download(download)
+        }
+        if not legacy_ids:
+            return False
+        ranges: list[list[int]] = []
+        for download in downloads:
+            if int(download["id"]) in legacy_ids:
+                self.db.update_download(download["id"], {"episodes": []})
+                continue
+            for item in download.get("episodes") or []:
+                if not isinstance(item, (list, tuple)) or len(item) < 3:
+                    continue
+                try:
+                    ranges.append([int(item[0]), int(item[1]), int(item[2])])
+                except (TypeError, ValueError):
+                    continue
+        covered = add_coverage({}, ranges)
+        self.db.update_subscription(sub_id, {"covered": covered})
+        sub["covered"] = covered
+        self.db.add_event(
+            "info",
+            f"Исправлено покрытие серий для «{sub['title']}»: мног-сезонная раздача "
+            "больше не считается одним сезоном.",
+            sub_id,
+        )
+        return True
+
+    def repair_legacy_coverage(self) -> int:
+        """Repair all subscriptions affected by the old multi-season parsing bug."""
+        repaired = 0
+        for sub in self.db.list_subscriptions():
+            if self._repair_legacy_coverage(sub):
+                repaired += 1
+        return repaired
+
     @staticmethod
     def _sub_source(sub: dict[str, Any]) -> str:
         source = sub.get("metadata_source")
@@ -1139,6 +1209,9 @@ class MonitorService:
         sub_id = int(sub["id"])
         title = sub["title"]
         started = time.monotonic()
+
+        # 0. Repair coverage polluted by an old multi-season pack misparse.
+        self._repair_legacy_coverage(sub)
 
         # 1. Refresh air dates / next episode from the metadata provider (best effort).
         if refresh_meta:

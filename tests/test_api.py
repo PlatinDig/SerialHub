@@ -27,7 +27,7 @@ def manual_payload(release, **extra):
 def test_health_status_and_static(client):
     r = client.get("/api/health")
     assert r.status_code == 200
-    assert r.json() == {"status": "ok", "app": "СериалХаб", "version": "1.4.4"}
+    assert r.json() == {"status": "ok", "app": "СериалХаб", "version": "1.4.5"}
     assert r.headers["x-content-type-options"] == "nosniff"
     assert r.headers["cache-control"] == "no-store"
 
@@ -721,6 +721,54 @@ def test_multi_season_pack_is_not_grabbed_for_single_season_subscription(
     r = client.post(f"/api/subscriptions/{sub_id}/check")
     assert r.status_code == 200
     assert r.json()["check"]["grabbed"] == []
+
+
+def test_legacy_multi_season_coverage_is_repaired_on_check(client, app, fake_providers):
+    release = make_release(1, "Мажор [S02] (2026) WEB-DL 1080p", seeders=20)
+    r = subscribe(
+        client,
+        title="Мажор",
+        tmdb_id=200,
+        seasons=[2],
+        release=release_payload(release),
+    )
+    assert r.status_code == 201
+    sub = r.json()["subscription"]
+    sub_id = sub["id"]
+    download_id = sub["downloads"][0]["id"]
+
+    # Simulate a database written by 1.4.3 before the parser fix: the
+    # multi-season pack was stored as S02E01-24 and marked all 24 covered.
+    db = app.state.db
+    db.update_download(
+        download_id,
+        {
+            "title": "Мажор [00-02x01-24 из 30] (2014-2026) WEB-DL 1080p",
+            "episodes": [[2, 1, 24]],
+        },
+    )
+    db.update_subscription(sub_id, {"covered": {"2": [[1, 24]]}})
+    assert client.get(f"/api/subscriptions/{sub_id}").json()["subscription"]["covered"] == {
+        "2": [[1, 24]]
+    }
+
+    fake_providers.releases = [
+        make_release(
+            3,
+            "Мажор [00-02x01-24 из 30] (2014-2026) WEB-DL 1080p",
+            seeders=500,
+        ),
+        make_release(2, "Мажор [S02] (2026) WEB-DL 1080p", seeders=20),
+    ]
+    r = client.post(f"/api/subscriptions/{sub_id}/check")
+    assert r.status_code == 200
+    body = r.json()
+    assert [g["title"] for g in body["check"]["grabbed"]] == [
+        "Мажор [S02] (2026) WEB-DL 1080p"
+    ]
+    assert body["subscription"]["covered"] == {"2": [[1, 4]]}
+    old = next(d for d in body["subscription"]["downloads"] if d["id"] == download_id)
+    assert old["episodes"] == []
 
 
 def test_max_grabs_per_check(client, fake_providers, fake_qbit):

@@ -286,6 +286,9 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
+        repaired = monitor.repair_legacy_coverage()
+        if repaired:
+            logger.info("Repaired legacy coverage for %s subscription(s)", repaired)
         task: asyncio.Task | None = None
         if run_scheduler:
             task = asyncio.create_task(scheduler_loop(monitor), name="serialhub-scheduler")

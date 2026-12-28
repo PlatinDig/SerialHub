@@ -17,7 +17,7 @@ from .settings import SettingsService
 logger = logging.getLogger("serialhub.jellyfin")
 
 TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p"
-ALLOWED_IMAGE_HOSTS = ("image.tmdb.org",)
+ALLOWED_IMAGE_HOSTS = ("image.tmdb.org", "kinopoiskapiunofficial.tech")
 ALLOWED_IMAGE_SUFFIXES = (".yandex.net",)
 MAX_IMAGE_BYTES = 12 * 1024 * 1024
 USER_AGENT = f"SerialHub/{APP_VERSION}"

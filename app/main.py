@@ -11,7 +11,14 @@ from fastapi import APIRouter, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from .config import APP_NAME, APP_VERSION, QUALITY_VALUES, SECRET_FIELDS, EnvConfig
+from .config import (
+    APP_NAME,
+    APP_VERSION,
+    KINOPOISK_API_VARIANTS,
+    QUALITY_VALUES,
+    SECRET_FIELDS,
+    EnvConfig,
+)
 from .images import ImageCacheError, ImageCacheService
 from .db import Database, utcnow
 from .monitor import (
@@ -514,7 +521,7 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
             "qbittorrent_verify_ssl",
         },
         "tmdb": {"tmdb_api_key"},
-        "kinopoisk": {"kinopoisk_api_key", "kinopoisk_base_url"},
+        "kinopoisk": {"kinopoisk_api_key", "kinopoisk_base_url", "kinopoisk_api"},
         "rutor": {"rutor_base_url"},
         "prowlarr": {"prowlarr_url", "prowlarr_api_key"},
         "jellyfin": {"jellyfin_url", "jellyfin_api_key"},
@@ -544,6 +551,11 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
                     text = validate_http_url(text)
                 except ValueError as exc:
                     raise HTTPException(status_code=422, detail=f"Параметр «{key}»: {exc}") from exc
+            if key == "kinopoisk_api" and text not in KINOPOISK_API_VARIANTS:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Параметр «kinopoisk_api» должен быть poiskkino или kinopoiskapiunofficial",
+                )
             clean[key] = text
         return clean
 
@@ -586,10 +598,17 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
         if body.service == "kinopoisk":
             key = str(overrides.get("kinopoisk_api_key") or "").strip() or None
             base = str(overrides.get("kinopoisk_base_url") or "").strip() or None
+            variant = str(overrides.get("kinopoisk_api") or "").strip() or None
             if key is None and not kinopoisk.is_configured():
                 return {"ok": False, "message": "Сначала укажите API-ключ Кинопоиска"}
             try:
-                client = KinopoiskClient(settings, timeout=15.0, key_override=key, base_override=base)
+                client = KinopoiskClient(
+                    settings,
+                    timeout=15.0,
+                    key_override=key,
+                    base_override=base,
+                    variant_override=variant,
+                )
                 info = await client.test_connection()
                 return {"ok": True, "message": info.get("message") or "Кинопоиск доступен"}
             except KinopoiskError as exc:

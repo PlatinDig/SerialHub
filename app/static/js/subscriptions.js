@@ -17,7 +17,7 @@ import {
   seasonsLabel,
   setLoading,
   toast,
-} from "./core.js?v=1.5.0";
+} from "./core.js?v=1.6.0";
 import {
   emit,
   on,
@@ -26,9 +26,9 @@ import {
   refreshSubscriptions,
   runCheckAll,
   state,
-} from "./store.js?v=1.5.0";
-import { downloadCardHtml } from "./overview.js?v=1.5.0";
-import { openSubscribeModal } from "./subscribe.js?v=1.5.0";
+} from "./store.js?v=1.6.0";
+import { downloadCardHtml } from "./overview.js?v=1.6.0";
+import { openSubscribeModal } from "./subscribe.js?v=1.6.0";
 
 export function registerSubscriptions(register) {
   register("subscriptions", {

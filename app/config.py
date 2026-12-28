@@ -6,12 +6,13 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "СериалХаб"
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.6.0"
 
 QUALITY_VALUES = ("any", "2160p", "1080p", "720p", "sd")
 SECRET_FIELDS = ("qbittorrent_password", "qbittorrent_api_key", "tmdb_api_key", "kinopoisk_api_key", "prowlarr_api_key", "jellyfin_api_key")
 BOOL_FIELDS = ("monitor_enabled", "qbittorrent_verify_ssl")
 METADATA_PROVIDERS = ("tmdb", "kinopoisk")
+KINOPOISK_API_VARIANTS = ("poiskkino", "kinopoiskapiunofficial")
 INT_FIELDS = {"monitor_interval_minutes": (5, 1440), "min_seeders_default": (0, 1000)}
 
 DEFAULT_SETTINGS: dict[str, Any] = {
@@ -26,6 +27,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "tmdb_api_key": "",
     "kinopoisk_api_key": "",
     "kinopoisk_base_url": "https://api.poiskkino.dev",
+    "kinopoisk_api": "poiskkino",
     "metadata_provider": "tmdb",
     "rutor_base_url": "https://rutor.info",
     "prowlarr_url": "",
@@ -73,6 +75,7 @@ class EnvConfig:
             "TMDB_API_KEY": ("tmdb_api_key", str),
             "KINOPOISK_API_KEY": ("kinopoisk_api_key", str),
             "KINOPOISK_BASE_URL": ("kinopoisk_base_url", str),
+            "KINOPOISK_API": ("kinopoisk_api", str),
             "METADATA_PROVIDER": ("metadata_provider", str),
             "PROWLARR_URL": ("prowlarr_url", str),
             "PROWLARR_API_KEY": ("prowlarr_api_key", str),

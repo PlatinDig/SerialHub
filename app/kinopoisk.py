@@ -5,9 +5,11 @@ import re
 import time
 from datetime import date
 from typing import Any
+from urllib.parse import quote, urlsplit
 
 import httpx
 
+from .config import KINOPOISK_API_VARIANTS
 from .localization import compact_seasons, localize_genres
 from .schedule import pick_next_episode
 from .settings import SettingsService
@@ -15,9 +17,14 @@ from .settings import SettingsService
 logger = logging.getLogger("serialhub.kinopoisk")
 
 KINOPOISK_BASE = "https://api.poiskkino.dev"
+KINOPOISK_UNOFFICIAL_BASE = "https://kinopoiskapiunofficial.tech"
 KINOPOISK_PAGE_SIZE = 20
-# Demo/free tokens can only paginate through the first 10 pages.
+# Demo/free tokens of poiskkino.dev can only paginate through the first 10 pages.
 KINOPOISK_MAX_PAGES = 10
+# kinopoiskapiunofficial.tech returns at most 400 films (20 pages).
+KINOPOISK_UNOFFICIAL_MAX_PAGES = 20
+# Country id for Россия in kinopoiskapiunofficial.tech filters.
+KINOPOISK_UNOFFICIAL_RUSSIA_ID = 34
 # Number of catalog queries whose cursor chains + pages are kept in memory.
 _CURSOR_CHAINS_LIMIT = 4
 
@@ -36,6 +43,23 @@ SORT_MAP = {
 }
 
 _IN_PRODUCTION_STATUSES = {"announced", "filming", "post-production", "pre-production"}
+
+_UNOFFICIAL_ORDER_MAP = {
+    "popular": "NUM_VOTE",
+    "new": "YEAR",
+    "rating": "RATING",
+}
+
+_UNOFFICIAL_STATUS_MAP = {
+    "ANNOUNCED": "announced",
+    "FILMING": "filming",
+    "COMPLETED": "completed",
+    "POST_PRODUCTION": "post-production",
+    "PRE_PRODUCTION": "pre-production",
+    "UNKNOWN": "",
+}
+
+_UNOFFICIAL_SERIES_TYPES = {"TV_SERIES", "MINI_SERIES"}
 
 _MOVIE_FIELDS = [
     "id",
@@ -234,9 +258,118 @@ def _card(item: dict[str, Any], media_type: str = "series") -> dict[str, Any]:
     return card
 
 
-class KinopoiskClient:
-    """Client for the unofficial Kinopoisk API (kinopoisk.dev / poiskkino.dev).
+def _unofficial_is_series(item: dict[str, Any]) -> bool:
+    type_name = str(item.get("type") or "").upper()
+    return (
+        type_name in _UNOFFICIAL_SERIES_TYPES
+        or item.get("serial") is True
+        or item.get("isSeries") is True
+    )
 
+
+def _normalize_unofficial_film(item: dict[str, Any]) -> dict[str, Any]:
+    """Adapt kinopoiskapiunofficial.tech film payloads to the internal shape."""
+    countries = [
+        {"name": str(entry.get("country") or entry.get("name"))}
+        for entry in (item.get("countries") or [])
+        if isinstance(entry, dict) and (entry.get("country") or entry.get("name"))
+    ]
+    genres = [
+        {"name": str(entry.get("genre") or entry.get("name"))}
+        for entry in (item.get("genres") or [])
+        if isinstance(entry, dict) and (entry.get("genre") or entry.get("name"))
+    ]
+    is_series = _unofficial_is_series(item)
+    production = str(item.get("productionStatus") or "").upper()
+    status = _UNOFFICIAL_STATUS_MAP.get(production, "")
+    if not status and item.get("completed") is True:
+        status = "completed"
+
+    poster_url = item.get("posterUrl") or item.get("posterUrlPreview")
+    preview_url = item.get("posterUrlPreview") or poster_url
+    backdrop_url = item.get("coverUrl") or poster_url
+    film_length = _to_int(item.get("filmLength"))
+    kinopoisk_id = item.get("kinopoiskId")
+    if kinopoisk_id is None:
+        kinopoisk_id = item.get("filmId")
+    name_ru = item.get("nameRu")
+    name_en = item.get("nameEn")
+    name_original = item.get("nameOriginal")
+    rating_kp = item.get("ratingKinopoisk")
+    if rating_kp is None:
+        rating_kp = item.get("rating")
+    vote_count = item.get("ratingKinopoiskVoteCount")
+    if vote_count is None:
+        vote_count = item.get("ratingVoteCount")
+    external_id: dict[str, Any] = {}
+    if item.get("imdbId"):
+        external_id["imdb"] = item.get("imdbId")
+
+    doc: dict[str, Any] = {
+        "id": kinopoisk_id,
+        "name": name_ru or name_en or name_original or "Без названия",
+        "alternativeName": name_original or name_en,
+        "enName": name_en or name_original,
+        "year": item.get("year") if item.get("year") is not None else item.get("startYear"),
+        "description": item.get("description") or item.get("shortDescription") or "",
+        "shortDescription": item.get("shortDescription"),
+        "poster": {"url": poster_url, "previewUrl": preview_url} if poster_url else None,
+        "backdrop": {"url": backdrop_url, "previewUrl": preview_url} if backdrop_url else None,
+        "rating": {"kp": rating_kp, "imdb": item.get("ratingImdb")},
+        "votes": {"kp": vote_count or 0},
+        "genres": genres,
+        "countries": countries,
+        "isSeries": is_series,
+        "type": "tv-series" if is_series else "movie",
+        "status": status,
+        "premiere": None,
+        "externalId": external_id,
+        "seriesLength": film_length if is_series and film_length > 0 else None,
+        "movieLength": film_length if not is_series and film_length > 0 else None,
+        "networks": [],
+    }
+    return doc
+
+
+def _normalize_unofficial_seasons(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Adapt kinopoiskapiunofficial.tech seasons payloads to the internal shape."""
+    docs: list[dict[str, Any]] = []
+    for season in payload.get("items") or []:
+        if not isinstance(season, dict):
+            continue
+        episodes: list[dict[str, Any]] = []
+        for episode in season.get("episodes") or []:
+            if not isinstance(episode, dict):
+                continue
+            number = _to_int(episode.get("episodeNumber") or episode.get("number"))
+            if number < 1:
+                continue
+            episodes.append(
+                {
+                    "number": number,
+                    "name": episode.get("nameRu") or episode.get("nameEn") or "",
+                    "airDate": _normalize_date(episode.get("releaseDate") or episode.get("airDate")),
+                    "description": episode.get("synopsis") or episode.get("description") or "",
+                }
+            )
+        episodes.sort(key=lambda entry: entry["number"])
+        dates = [entry["airDate"] for entry in episodes if entry.get("airDate")]
+        docs.append(
+            {
+                "number": _to_int(season.get("number")),
+                "episodesCount": len(episodes),
+                "episodes": episodes,
+                "airDate": min(dates) if dates else None,
+            }
+        )
+    return docs
+
+
+class KinopoiskClient:
+    """Client for Kinopoisk metadata APIs.
+
+    Supports both Kinopoisk Dev (``api.poiskkino.dev``, API v1.5) and
+    Kinopoisk API Unofficial (``kinopoiskapiunofficial.tech``, API v2.2).
     Exposes the same high-level interface as ``TMDBClient`` so the catalog,
     subscription creation and monitor can use either metadata provider.
     """
@@ -247,14 +380,16 @@ class KinopoiskClient:
         timeout: float = 20.0,
         key_override: str | None = None,
         base_override: str | None = None,
+        variant_override: str | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ):
         self.settings = settings
         self.timeout = timeout
         self.key_override = key_override
         self.base_override = base_override
+        self.variant_override = str(variant_override or "").strip().lower() or None
         self.transport = transport
-        self._series_cache: dict[int, tuple[float, dict[str, Any]]] = {}
+        self._series_cache: dict[tuple[str, str, int], tuple[float, dict[str, Any]]] = {}
         # Catalog pages are cursor-based in API v1.5, so we keep the cursor
         # chain and fetched pages for the last few queries in memory.
         self._movie_chains: dict[str, dict[str, Any]] = {}
@@ -264,11 +399,45 @@ class KinopoiskClient:
             return str(self.key_override).strip()
         return str(self.settings.effective().get("kinopoisk_api_key") or "").strip()
 
-    def _base_url(self) -> str:
+    @staticmethod
+    def _is_unofficial_host(base: str) -> bool:
+        try:
+            host = (urlsplit(base).hostname or "").lower()
+        except ValueError:
+            return False
+        return host == "kinopoiskapiunofficial.tech" or host.endswith(".kinopoiskapiunofficial.tech")
+
+    def _configured_base(self) -> str:
         if self.base_override is not None and str(self.base_override).strip():
             return str(self.base_override).strip().rstrip("/")
         configured = str(self.settings.effective().get("kinopoisk_base_url") or "").strip()
-        return (configured or KINOPOISK_BASE).rstrip("/")
+        return configured.rstrip("/")
+
+    def _configured_variant(self) -> str:
+        if self.variant_override in KINOPOISK_API_VARIANTS:
+            return self.variant_override
+        configured = str(self.settings.effective().get("kinopoisk_api") or "").strip().lower()
+        return configured if configured in KINOPOISK_API_VARIANTS else "poiskkino"
+
+    def _api_variant(self) -> str:
+        base = self._configured_base()
+        if self._is_unofficial_host(base):
+            return "kinopoiskapiunofficial"
+        return self._configured_variant()
+
+    def _is_unofficial(self) -> bool:
+        return self._api_variant() == "kinopoiskapiunofficial"
+
+    def _base_url(self) -> str:
+        base = self._configured_base()
+        if self._api_variant() == "kinopoiskapiunofficial":
+            if not base or base in {KINOPOISK_BASE, "https://eu-api.poiskkino.dev"}:
+                return KINOPOISK_UNOFFICIAL_BASE
+            return base
+        return base or KINOPOISK_BASE
+
+    def _max_pages(self) -> int:
+        return KINOPOISK_UNOFFICIAL_MAX_PAGES if self._is_unofficial() else KINOPOISK_MAX_PAGES
 
     def is_configured(self) -> bool:
         return bool(self._api_key())
@@ -314,9 +483,21 @@ class KinopoiskClient:
             detail = ""
 
         if response.status_code == 401:
+            site = (
+                "kinopoiskapiunofficial.tech"
+                if self._is_unofficial()
+                else "poiskkino.dev"
+            )
             raise KinopoiskError(
-                "Кинопоиск отклонил API-ключ. Проверьте токен в личном кабинете poiskkino.dev.",
+                f"Кинопоиск отклонил API-ключ. Проверьте токен в личном кабинете {site}.",
                 401,
+            )
+        if response.status_code == 402 and self._is_unofficial():
+            if detail:
+                raise KinopoiskError(f"Кинопоиск ограничил доступ: {detail}", 403)
+            raise KinopoiskError(
+                "Кинопоиск ограничил доступ: превышен лимит запросов (дневной или общий).",
+                403,
             )
         if response.status_code == 403:
             if detail:
@@ -342,6 +523,37 @@ class KinopoiskClient:
         return payload
 
     async def test_connection(self) -> dict[str, Any]:
+        if self._is_unofficial():
+            key = self._api_key()
+            if not key:
+                raise KinopoiskError(
+                    "Кинопоиск API-ключ не настроен. Добавьте ключ в разделе «Настройки».",
+                    503,
+                )
+            data = await self._get(
+                f"/api/v1/api_keys/{quote(key, safe='')}",
+                not_found_message="API-ключ Кинопоиска не найден.",
+            )
+            daily = data.get("dailyQuota") if isinstance(data.get("dailyQuota"), dict) else {}
+            value = daily.get("value")
+            used = daily.get("used")
+            remaining = None
+            if value is not None:
+                remaining = max(0, _to_int(value) - _to_int(used))
+            account = str(data.get("accountType") or "").strip()
+            if remaining is not None and value is not None:
+                message = (
+                    "Кинопоиск доступен, ключ рабочий. "
+                    f"Осталось запросов на сегодня: {remaining} из {_to_int(value)}"
+                )
+                if account:
+                    message += f" (тариф {account})"
+            else:
+                message = "Кинопоиск доступен, ключ рабочий"
+                if account:
+                    message += f" (тариф {account})"
+            return {"ok": True, "message": message, "sample": remaining}
+
         # /v1.5/token does not consume the daily request quota.
         data = await self._get("/v1.5/token")
         remaining = data.get("requestsRemaining")
@@ -406,10 +618,18 @@ class KinopoiskClient:
         media_type: str = "series",
         category: str = "russian",
     ) -> dict[str, Any]:
-        page = max(1, min(int(page), KINOPOISK_MAX_PAGES))
         media_type = media_type if media_type in MEDIA_TYPES else "series"
         category = category if category in CATEGORIES else "russian"
         sort = sort if sort in SORT_MAP else "popular"
+        page = max(1, min(int(page), self._max_pages()))
+        if self._is_unofficial():
+            return await self._browse_unofficial(
+                query,
+                page=page,
+                sort=sort,
+                media_type=media_type,
+                category=category,
+            )
         if query and query.strip():
             data = await self._get(
                 "/v1.5/movie/search",
@@ -484,7 +704,74 @@ class KinopoiskClient:
             "category": category,
         }
 
+    async def _browse_unofficial(
+        self,
+        query: str | None,
+        *,
+        page: int,
+        sort: str,
+        media_type: str,
+        category: str,
+    ) -> dict[str, Any]:
+        query_text = (query or "").strip()
+        params: dict[str, Any] = {
+            "page": page,
+            "type": "TV_SERIES" if media_type == "series" else "FILM",
+            "order": _UNOFFICIAL_ORDER_MAP.get(sort, "NUM_VOTE"),
+        }
+        if query_text:
+            params["keyword"] = query_text
+        if category == "russian":
+            params["countries"] = KINOPOISK_UNOFFICIAL_RUSSIA_ID
+        data = await self._get("/api/v2.2/films", params)
+        raw_docs = [
+            _normalize_unofficial_film(item)
+            for item in (data.get("items") or [])
+            if isinstance(item, dict)
+        ]
+        filtered_docs = [
+            doc
+            for doc in raw_docs
+            if _matches_media_type(doc, media_type) and _matches_category(doc, category)
+        ]
+        if query_text:
+            if sort == "new":
+                filtered_docs.sort(key=lambda doc: _year_from(doc) or 0, reverse=True)
+            elif sort == "rating":
+                filtered_docs.sort(
+                    key=lambda doc: _to_float((doc.get("rating") or {}).get("kp")) or 0.0,
+                    reverse=True,
+                )
+        results = [_card(doc, media_type) for doc in filtered_docs]
+        total = _to_int(data.get("total"))
+        total_pages = _to_int(data.get("totalPages"))
+        if total_pages <= 0 and total > 0:
+            total_pages = (total + KINOPOISK_PAGE_SIZE - 1) // KINOPOISK_PAGE_SIZE
+        total_pages = max(1, min(total_pages or 1, self._max_pages()))
+        filtered = (category == "russian") if query_text else (category != "russian")
+        return {
+            "source": "kinopoisk",
+            "results": results,
+            "page": page,
+            "total_pages": total_pages,
+            "total_results": total or len(results),
+            "filtered_russian": filtered,
+            "sort": sort,
+            "media_type": media_type,
+            "category": category,
+        }
+
     async def _fetch_seasons(self, kp_id: int, http: httpx.AsyncClient) -> list[dict[str, Any]]:
+        if self._is_unofficial():
+            try:
+                payload = await self._get(
+                    f"/api/v2.2/films/{int(kp_id)}/seasons",
+                    client=http,
+                )
+            except KinopoiskError as exc:
+                logger.warning("Kinopoisk seasons for %s failed: %s", kp_id, exc.message)
+                return []
+            return _normalize_unofficial_seasons(payload)
         docs: list[dict[str, Any]] = []
         cursor: str | None = None
         for _ in range(KINOPOISK_MAX_PAGES):
@@ -528,7 +815,7 @@ class KinopoiskClient:
         media_type: str = "series",
     ) -> dict[str, Any]:
         media_type = media_type if media_type in MEDIA_TYPES else "series"
-        cache_key = (media_type, int(kp_id))
+        cache_key = (self._api_variant(), media_type, int(kp_id))
         if use_cache and cache_key in self._series_cache:
             cached_at, cached = self._series_cache[cache_key]
             if time.monotonic() - cached_at < 600:
@@ -539,11 +826,19 @@ class KinopoiskClient:
             else "Сериал не найден в Кинопоиске."
         )
         async with httpx.AsyncClient(timeout=self.timeout, transport=self.transport) as http:
-            data = await self._get(
-                f"/v1.5/movie/{int(kp_id)}",
-                client=http,
-                not_found_message=not_found,
-            )
+            if self._is_unofficial():
+                raw_data = await self._get(
+                    f"/api/v2.2/films/{int(kp_id)}",
+                    client=http,
+                    not_found_message=not_found,
+                )
+                data = _normalize_unofficial_film(raw_data)
+            else:
+                data = await self._get(
+                    f"/v1.5/movie/{int(kp_id)}",
+                    client=http,
+                    not_found_message=not_found,
+                )
             season_docs: list[dict[str, Any]] = []
             if media_type == "series":
                 season_docs = await self._fetch_seasons(int(kp_id), http)
@@ -724,7 +1019,7 @@ class KinopoiskClient:
                 "seasons": seasons,
                 "next_episode_to_air": next_episode,
                 "last_episode_to_air": last_episode,
-                "homepage": f"https://www.kinopoisk.ru/series/{cache_key[1]}/",
+                "homepage": f"https://www.kinopoisk.ru/series/{int(kp_id)}/",
                 "external_tmdb_id": external_tmdb_id,
                 "metadata": {
                     "season_episode_counts": counts,

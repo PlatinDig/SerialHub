@@ -55,7 +55,7 @@ docker run -d --name serialhub --restart unless-stopped \
   platondig/serialhub:latest
 ```
 
-Теги образа: `1.5.0`, `latest`. Обновление: `docker compose pull && docker compose up -d`
+Теги образа: `1.6.0`, `latest`. Обновление: `docker compose pull && docker compose up -d`
 (или `docker pull platondig/serialhub:latest` и пересоздать контейнер).
 
 Откройте <http://localhost:8088>. База данных хранится в `./data/serialhub.db`,
@@ -152,23 +152,40 @@ cp .env.example .env       # необязательно: настройки мо
 
 ### Кинопоиск (альтернатива TMDB)
 
-1. Зарегистрируйтесь в <https://dashboard.poiskkino.dev> (API Kinopoisk Dev) и
-   скопируйте токен.
-2. Вставьте токен в раздел **Настройки → Кинопоиск** и нажмите
-   «Проверить Кинопоиск» — кнопка покажет остаток запросов по тарифу.
+Поддерживаются два сервиса API Кинопоиска:
+
+- **Kinopoisk Dev** (`https://api.poiskkino.dev`, API v1.5) — зарегистрируйтесь в
+  <https://dashboard.poiskkino.dev> и скопируйте токен.
+- **Kinopoisk API Unofficial** (`https://kinopoiskapiunofficial.tech`, API v2.2) —
+  зарегистрируйтесь на <https://kinopoiskapiunofficial.tech> и скопируйте API-ключ.
+  На бесплатном тарифе действует лимит 500 запросов в сутки (и 25 запросов в секунду).
+
+1. В разделе **Настройки → Кинопоиск** выберите **Сервис API** (`Kinopoisk Dev` или
+   `Kinopoisk API Unofficial`) и вставьте токен от выбранного сервиса.
+2. Нажмите «Проверить Кинопоиск» — кнопка покажет остаток запросов по тарифу/квоте.
 3. При желании выберите **Основной источник метаданных** (TMDB или Кинопоиск)
    в разделе **Настройки → Источник метаданных**.
 
-Запросы идут к `https://api.poiskkino.dev` (API v1.5) с заголовком `X-API-KEY`;
-адрес можно поменять на зеркало (например `https://eu-api.poiskkino.dev`).
-Каталог Кинопоиска поддерживает сериалы (`type=tv-series`, `isSeries=true`) и фильмы
-(`type=movie`, `isSeries=false`), а также категории «Российские» (`countries.name=+Россия`),
-«Иностранные» и «Все». На бесплатном тарифе доступны первые 10 страниц каталога. Каждый источник
-независим: подписка хранит, откуда взяты её метаданные (`metadata_source`,
-`tmdb_id` либо `kinopoisk_id`, а также `media_type`), а при обновлении серий или
-фильма обращается к своему источнику. Если ключ основного источника не задан,
-используется второй настроенный; в каталоге при наличии обоих ключей есть
-переключатель «TMDB / Кинопоиск».
+Запросы идут с заголовком `X-API-KEY`; адрес API можно поменять в поле «Адрес API»
+(например, зеркало `https://eu-api.poiskkino.dev`). Если в адресе указан домен
+`kinopoiskapiunofficial.tech`, нужный сервис определяется автоматически.
+Каталог Кинопоиска поддерживает сериалы и фильмы, а также категории «Российские»,
+«Иностранные» и «Все»:
+
+- Kinopoisk Dev: сериалы (`type=tv-series`, `isSeries=true`), фильмы
+  (`type=movie`, `isSeries=false`), российские — `countries.name=+Россия`;
+  на бесплатном тарифе доступны первые 10 страниц каталога.
+- Kinopoisk API Unofficial: `/api/v2.2/films` (`type=TV_SERIES` или `FILM`,
+  `countries=34` для России), карточка — `/api/v2.2/films/{id}`, сезоны —
+  `/api/v2.2/films/{id}/seasons`; каталог отдаёт не более 400 фильмов
+  (20 страниц по 20). Постеры с `kinopoiskapiunofficial.tech` и `*.yandex.net`
+  проксируются через локальный кэш изображений.
+
+Каждый источник независим: подписка хранит, откуда взяты её метаданные
+(`metadata_source`, `tmdb_id` либо `kinopoisk_id`, а также `media_type`), а при
+обновлении серий или фильма обращается к своему источнику. Если ключ основного
+источника не задан, используется второй настроенный; в каталоге при наличии обоих
+ключей есть переключатель «TMDB / Кинопоиск».
 
 Подробнее о каталоге:
 
@@ -321,8 +338,9 @@ RuTracker не поддерживается как встроенный исто
 | `QBITTORRENT_TAGS` | `serialhub` | Дополнительные теги через запятую |
 | `QBITTORRENT_VERIFY_SSL` | `true` | Проверять TLS-сертификат qBittorrent |
 | `TMDB_API_KEY` | — | Ключ TMDB v3 или токен v4 |
-| `KINOPOISK_API_KEY` | — | Токен API Кинопоиска (Kinopoisk Dev) |
-| `KINOPOISK_BASE_URL` | `https://api.poiskkino.dev` | Адрес API Кинопоиска (можно зеркало) |
+| `KINOPOISK_API_KEY` | — | Токен API Кинопоиска (Kinopoisk Dev или Kinopoisk API Unofficial) |
+| `KINOPOISK_API` | `poiskkino` | Сервис API Кинопоиска: `poiskkino` (api.poiskkino.dev) или `kinopoiskapiunofficial` (kinopoiskapiunofficial.tech) |
+| `KINOPOISK_BASE_URL` | `https://api.poiskkino.dev` | Адрес API Кинопоиска (можно зеркало или `https://kinopoiskapiunofficial.tech`) |
 | `METADATA_PROVIDER` | `tmdb` | Основной источник метаданных: `tmdb` или `kinopoisk` |
 | `RUTOR_BASE_URL` | `https://rutor.info` | Базовый адрес Rutor |
 | `PROWLARR_URL` / `PROWLARR_API_KEY` | — | Подключение Prowlarr |
@@ -347,7 +365,7 @@ RuTracker не поддерживается как встроенный исто
 | `GET /api/status` | Состояние qBittorrent/TMDB/Кинопоиска/Prowlarr/Jellyfin/мониторинга |
 | `GET /api/settings`, `PUT /api/settings` | Чтение и сохранение настроек (секреты замаскированы) |
 | `POST /api/settings/test` | Проверка подключения сервиса (`qbittorrent`, `tmdb`, `kinopoisk`, `prowlarr`, `rutor`, `jellyfin`) с учётом несохранённых overrides |
-| `GET /api/images` | Прокси и файловый кэш постеров/фонов (`path`, `size`); допустимы только TMDB и `*.yandex.net` |
+| `GET /api/images` | Прокси и файловый кэш постеров/фонов (`path`, `size`); допустимы только TMDB, `kinopoiskapiunofficial.tech` и `*.yandex.net` |
 | `GET /api/series/search` | Каталог/поиск сериалов и фильмов (`source=tmdb\|kinopoisk`, `media_type=series\|movie`, `category=russian\|foreign\|all`; по умолчанию российские сериалы) |
 | `GET /api/series/{id}?source=...&media_type=...` | Карточка сериала или фильма, сезоны (у фильма пустые), `source`/`source_id`, `tracked_subscription_id` |
 | `GET /api/series/{id}/releases?source=...&media_type=...` | Раздачи для сериала или фильма (с фильтром по названию) |
@@ -428,9 +446,11 @@ RuTracker не поддерживается как встроенный исто
 - «Полный сезон» раскрывается по вышедшим сериям TMDB или Кинопоиска; если источник
   не знает о сериале (ручная подписка без `tmdb_id`/`kinopoisk_id`), считается,
   что в сезоне 30 серий.
-- **Кинопоиск** работает через сторонний API `api.poiskkino.dev` (Kinopoisk Dev),
-  а не через официальный API Кинопоиска; нужен токен и учитываются лимиты тарифа
-  (на бесплатном тарифе — только первые 10 страниц каталога).
+- **Кинопоиск** работает через сторонние API `api.poiskkino.dev` (Kinopoisk Dev)
+  или `kinopoiskapiunofficial.tech` (Kinopoisk API Unofficial), а не через официальный
+  API Кинопоиска; нужен токен и учитываются лимиты тарифа/квоты (у Kinopoisk Dev на
+  бесплатном тарифе — только первые 10 страниц каталога, у Kinopoisk API Unofficial —
+  500 запросов в сутки и не более 400 фильмов в каталоге).
 - Встроенный вход по паролю включается переменной `SERIALHUB_PASSWORD`. Если она не
   задана, веб-интерфейс открыт — не выставляйте порт в интернет без пароля и
   reverse-proxy с HTTPS (либо Basic Auth/VPN).

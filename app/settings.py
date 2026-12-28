@@ -3,7 +3,14 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any
 
-from .config import BOOL_FIELDS, DEFAULT_SETTINGS, INT_FIELDS, METADATA_PROVIDERS, SECRET_FIELDS
+from .config import (
+    BOOL_FIELDS,
+    DEFAULT_SETTINGS,
+    INT_FIELDS,
+    KINOPOISK_API_VARIANTS,
+    METADATA_PROVIDERS,
+    SECRET_FIELDS,
+)
 from .db import Database
 from .security import validate_http_url
 
@@ -91,6 +98,12 @@ class SettingsService:
                 if provider not in METADATA_PROVIDERS:
                     raise SettingsError(f"Неизвестный источник метаданных: {provider}")
                 clean[key] = provider
+                continue
+            if key == "kinopoisk_api":
+                variant = str(value).strip().lower()
+                if variant not in KINOPOISK_API_VARIANTS:
+                    raise SettingsError(f"Неизвестный сервис API Кинопоиска: {variant}")
+                clean[key] = variant
                 continue
             if key in INT_FIELDS:
                 low, high = INT_FIELDS[key]

@@ -66,6 +66,7 @@ class SettingsIn(BaseModel):
     tmdb_api_key: str | None = Field(default=None, max_length=4096)
     kinopoisk_api_key: str | None = Field(default=None, max_length=4096)
     kinopoisk_base_url: str | None = Field(default=None, max_length=2048)
+    kinopoisk_api: Literal["poiskkino", "kinopoiskapiunofficial"] | None = None
     metadata_provider: Literal["tmdb", "kinopoisk"] | None = None
     rutor_base_url: str | None = Field(default=None, max_length=2048)
     prowlarr_url: str | None = Field(default=None, max_length=2048)

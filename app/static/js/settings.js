@@ -1,7 +1,7 @@
 /* СериалХаб — экран «Настройки» */
 
-import { api, esc, icon, setLoading, toast } from "./core.js?v=1.5.0";
-import { on, refreshSettings, refreshStatus, state, updateChrome } from "./store.js?v=1.5.0";
+import { api, esc, icon, setLoading, toast } from "./core.js?v=1.6.0";
+import { on, refreshSettings, refreshStatus, state, updateChrome } from "./store.js?v=1.6.0";
 
 export function registerSettings(register) {
   register("settings", {
@@ -16,7 +16,7 @@ const SECRET_PLACEHOLDERS = {
   qbittorrent_password: "Пароль WebUI qBittorrent",
   qbittorrent_api_key: "API-ключ из qBittorrent 5.2+",
   tmdb_api_key: "API-ключ v3 или Read Access Token v4",
-  kinopoisk_api_key: "Токен из dashboard.poiskkino.dev",
+  kinopoisk_api_key: "Токен poiskkino.dev или kinopoiskapiunofficial.tech",
   prowlarr_api_key: "API-ключ Prowlarr",
   jellyfin_api_key: "API-ключ из Jellyfin (Dashboard → API Keys)",
 };
@@ -133,7 +133,7 @@ function asideHtml(status) {
         <div class="aside-tip"><strong>qBittorrent.</strong> Включите WebUI: «Настройки → Веб-интерфейс». В qBittorrent 5.2+ можно вместо логина и пароля указать API-ключ (WebUI → API-ключи). Если СериалХаб запущен в Docker, адрес локального qBittorrent — <code>http://host.docker.internal:8080</code>, а не <code>localhost</code>.</div>
         <div class="aside-tip"><strong>Jellyfin.</strong> В медиатеки «Сериалы» и «Фильмы» добавляйте ту же папку, что указана в «Папке сохранения» (или папку загрузок qBittorrent по умолчанию). Каждая раздача ложится туда отдельной папкой с названием сериала или фильма — не выбирайте промежуточную папку вроде «Сериалы» внутри библиотеки, иначе Jellyfin покажет её как сериал. Если указать адрес и API-ключ Jellyfin, СериалХаб после завершения загрузки сам обновит библиотеку и проставит сериалу или фильму название, постер, год, описание и жанры.</div>
         <div class="aside-tip"><strong>TMDB.</strong> Бесплатный ключ выдаётся в личном кабинете <a class="link" href="https://www.themoviedb.org/settings/api" target="_blank" rel="noopener noreferrer">themoviedb.org → API</a>. Подойдёт ключ v3 или токен v4.</div>
-        <div class="aside-tip"><strong>Кинопоиск.</strong> Альтернативный источник метаданных. Токен выдаётся в <a class="link" href="https://dashboard.poiskkino.dev" target="_blank" rel="noopener noreferrer">dashboard.poiskkino.dev</a>; запросы идут через API <code>api.poiskkino.dev</code>.</div>
+        <div class="aside-tip"><strong>Кинопоиск.</strong> Альтернативный источник метаданных. Поддерживаются два сервиса: <a class="link" href="https://dashboard.poiskkino.dev" target="_blank" rel="noopener noreferrer">Kinopoisk Dev</a> (<code>api.poiskkino.dev</code>) и <a class="link" href="https://kinopoiskapiunofficial.tech" target="_blank" rel="noopener noreferrer">Kinopoisk API Unofficial</a> (<code>kinopoiskapiunofficial.tech</code>). Выберите сервис и вставьте токен от него.</div>
         <div class="aside-tip"><strong>Prowlarr.</strong> Необязателен: если он у вас есть, СериалХаб будет искать раздачи и через него, объединяя результаты с Rutor.</div>
       </div>
     </section>`;
@@ -229,8 +229,9 @@ async function renderSettings(root) {
             </div>
           </div>
           <div class="form-grid">
-            ${textField({ name: "kinopoisk_api_key", label: "API-ключ (токен)", secret: true, clearable: true, secretSet: kinopoiskSet, placeholder: SECRET_PLACEHOLDERS.kinopoisk_api_key, span: true, hint: `Токен выдаётся в личном кабинете <a class="link" href="https://dashboard.poiskkino.dev" target="_blank" rel="noopener noreferrer">dashboard.poiskkino.dev</a>. Запросы идут через <code>api.poiskkino.dev</code>; на бесплатном тарифе доступны первые 10 страниц каталога.` })}
-            ${textField({ name: "kinopoisk_base_url", label: "Адрес API", value: values.kinopoisk_base_url || "https://api.poiskkino.dev", placeholder: "https://api.poiskkino.dev", span: true, hint: "Обычно менять не нужно. Можно указать зеркало <code>https://eu-api.poiskkino.dev</code>." })}
+            ${selectField({ name: "kinopoisk_api", label: "Сервис API", value: values.kinopoisk_api || "poiskkino", options: [{ value: "poiskkino", label: "Kinopoisk Dev (api.poiskkino.dev)" }, { value: "kinopoiskapiunofficial", label: "Kinopoisk API Unofficial (kinopoiskapiunofficial.tech)" }], span: true, hint: "Выберите сервис, в котором получен токен. Адрес API определяется автоматически по выбранному сервису или по домену в поле «Адрес API»." })}
+            ${textField({ name: "kinopoisk_api_key", label: "API-ключ (токен)", secret: true, clearable: true, secretSet: kinopoiskSet, placeholder: SECRET_PLACEHOLDERS.kinopoisk_api_key, span: true, hint: `Токен выдаётся в <a class="link" href="https://dashboard.poiskkino.dev" target="_blank" rel="noopener noreferrer">dashboard.poiskkino.dev</a> (Kinopoisk Dev) или на <a class="link" href="https://kinopoiskapiunofficial.tech" target="_blank" rel="noopener noreferrer">kinopoiskapiunofficial.tech</a> (Kinopoisk API Unofficial). На бесплатном тарифе Kinopoisk Dev доступны первые 10 страниц каталога, у Kinopoisk API Unofficial — 500 запросов в сутки.` })}
+            ${textField({ name: "kinopoisk_base_url", label: "Адрес API", value: values.kinopoisk_base_url || "https://api.poiskkino.dev", placeholder: "https://api.poiskkino.dev", span: true, hint: "Обычно менять не нужно. Для Kinopoisk Dev можно указать зеркало <code>https://eu-api.poiskkino.dev</code>, для Kinopoisk API Unofficial — <code>https://kinopoiskapiunofficial.tech</code>." })}
           </div>
           <div style="margin-top:18px">${testRow("kinopoisk", "Проверить Кинопоиск")}</div>
         </section>
@@ -404,7 +405,25 @@ async function renderSettings(root) {
     }
     updateDirty();
   });
-  form.addEventListener("change", updateDirty);
+  form.addEventListener("change", (event) => {
+    const target = event.target;
+    if (target?.name === "kinopoisk_api") {
+      const baseEl = inputOf("kinopoisk_base_url");
+      if (baseEl) {
+        const current = String(baseEl.value || "").trim().replace(/\/+$/, "");
+        if (target.value === "kinopoiskapiunofficial") {
+          if (!current || current === "https://api.poiskkino.dev" || current === "https://eu-api.poiskkino.dev") {
+            baseEl.value = "https://kinopoiskapiunofficial.tech";
+          }
+        } else if (target.value === "poiskkino") {
+          if (!current || current === "https://kinopoiskapiunofficial.tech") {
+            baseEl.value = "https://api.poiskkino.dev";
+          }
+        }
+      }
+    }
+    updateDirty();
+  });
 
   form.addEventListener("click", (event) => {
     const toggle = event.target.closest("[data-toggle-secret]");
@@ -543,7 +562,7 @@ async function renderSettings(root) {
           if (toggle) toggle.innerHTML = icon("eye");
         }
       }
-      for (const name of ["qbittorrent_url", "rutor_base_url", "prowlarr_url", "kinopoisk_base_url", "jellyfin_url", "metadata_provider", "monitor_interval_minutes", "min_seeders_default"]) {
+      for (const name of ["qbittorrent_url", "rutor_base_url", "prowlarr_url", "kinopoisk_base_url", "kinopoisk_api", "jellyfin_url", "metadata_provider", "monitor_interval_minutes", "min_seeders_default"]) {
         const el = inputOf(name);
         if (el) el.value = values[name] ?? "";
       }
@@ -583,6 +602,7 @@ async function renderSettings(root) {
       const key = inputOf("kinopoisk_api_key")?.value.trim();
       if (key) overrides.kinopoisk_api_key = key;
       overrides.kinopoisk_base_url = data.kinopoisk_base_url;
+      overrides.kinopoisk_api = data.kinopoisk_api;
     } else if (service === "rutor") {
       overrides.rutor_base_url = data.rutor_base_url;
     } else if (service === "prowlarr") {

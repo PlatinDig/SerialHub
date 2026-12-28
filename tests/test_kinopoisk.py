@@ -699,3 +699,400 @@ async def test_get_series_movie_404_message():
     assert exc.value.status_code == 404
     assert exc.value.message == "Фильм не найден в Кинопоиске."
     assert len(requests) == 1
+
+
+# ---------------------------------------------------------------------------
+# Kinopoisk API Unofficial (kinopoiskapiunofficial.tech)
+# ---------------------------------------------------------------------------
+
+UNOFFICIAL_BASE = "https://kinopoiskapiunofficial.tech"
+
+
+def make_unofficial_client(handler, **kwargs: Any):
+    return make_client(
+        handler,
+        settings_values={"kinopoisk_api": "kinopoiskapiunofficial"},
+        **kwargs,
+    )
+
+
+async def test_unofficial_connection_quota_and_endpoint_detection():
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        assert request.headers["X-API-KEY"] == "kp-test-key"
+        assert request.url.path == "/api/v1/api_keys/kp-test-key"
+        return httpx.Response(
+            200,
+            json={
+                "accountType": "FREE",
+                "dailyQuota": {"value": 500, "used": 12},
+                "totalQuota": {"value": 1000, "used": 20},
+            },
+        )
+
+    client, _ = make_unofficial_client(handler)
+    # Even with the default poiskkino URL stored, the explicit variant wins.
+    result = await client.test_connection()
+    assert result["ok"] is True
+    assert result["sample"] == 488
+    assert "488" in result["message"] and "500" in result["message"]
+    assert "FREE" in result["message"]
+    assert str(seen[0].url).startswith(f"{UNOFFICIAL_BASE}/api/v1/api_keys/")
+
+    # The hostname in the base URL enables the unofficial API automatically.
+    detected, detected_requests = make_client(
+        handler,
+        settings_values={"kinopoisk_base_url": "https://kinopoiskapiunofficial.tech/"},
+    )
+    result = await detected.test_connection()
+    assert result["ok"] is True
+    assert detected_requests[0].url.host == "kinopoiskapiunofficial.tech"
+
+
+@pytest.mark.parametrize(
+    "status, body, expected_status, expected_fragment",
+    [
+        (401, {"message": "Пустой или неправильный токен"}, 401, "отклонил API-ключ"),
+        (402, {"message": "Превышен дневной лимит"}, 403, "Превышен дневной лимит"),
+        (402, None, 403, "превышен лимит запросов"),
+        (403, {"message": "Пользователь неактивен"}, 403, "Пользователь неактивен"),
+        (404, {"message": "not found"}, 404, "API-ключ Кинопоиска не найден"),
+        (429, {"message": "slow down"}, 429, "ограничил частоту"),
+        (500, {"message": "boom"}, 502, "boom"),
+        (500, None, 502, "500"),
+    ],
+)
+async def test_unofficial_error_mapping(status, body, expected_status, expected_fragment):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if body is None:
+            return httpx.Response(status, content=b"not json")
+        return httpx.Response(status, json=body)
+
+    client, _ = make_unofficial_client(handler)
+    with pytest.raises(KinopoiskError) as exc:
+        await client.test_connection()
+    assert exc.value.status_code == expected_status
+    assert expected_fragment in exc.value.message
+    if status == 401:
+        assert "kinopoiskapiunofficial.tech" in exc.value.message
+
+
+async def test_unofficial_browse_series_movie_categories_and_search():
+    captured: list[tuple[str, dict[str, str]]] = []
+    items = [
+        {
+            "kinopoiskId": 100,
+            "nameRu": "Мажор",
+            "nameEn": "Major",
+            "nameOriginal": "Мажор",
+            "type": "TV_SERIES",
+            "year": 2014,
+            "ratingKinopoisk": 7.4,
+            "ratingKinopoiskVoteCount": 5000,
+            "countries": [{"country": "Россия"}],
+            "genres": [{"genre": "драма"}],
+            "posterUrl": "https://kinopoiskapiunofficial.tech/images/posters/kp/100.jpg",
+            "posterUrlPreview": "https://kinopoiskapiunofficial.tech/images/posters/kp_small/100.jpg",
+        },
+        {
+            "kinopoiskId": 101,
+            "nameRu": "Иностранный сериал",
+            "nameEn": "Foreign Show",
+            "nameOriginal": "Foreign Show",
+            "type": "TV_SERIES",
+            "year": 2024,
+            "ratingKinopoisk": 8.6,
+            "countries": [{"country": "США"}],
+            "genres": [{"genre": "драма"}],
+            "posterUrl": "https://kinopoiskapiunofficial.tech/images/posters/kp/101.jpg",
+        },
+        {
+            "kinopoiskId": 102,
+            "nameRu": "Не сериал",
+            "nameEn": "Film",
+            "nameOriginal": "Film",
+            "type": "FILM",
+            "year": 2020,
+            "countries": [{"country": "Россия"}],
+            "genres": [{"genre": "комедия"}],
+            "posterUrl": "https://kinopoiskapiunofficial.tech/images/posters/kp/102.jpg",
+        },
+        {
+            "kinopoiskId": 103,
+            "nameRu": "Дюна",
+            "nameEn": "Dune",
+            "nameOriginal": "Dune",
+            "type": "FILM",
+            "year": 2021,
+            "ratingKinopoisk": 8.0,
+            "countries": [{"country": "США"}],
+            "genres": [{"genre": "фантастика"}],
+            "posterUrl": "https://kinopoiskapiunofficial.tech/images/posters/kp/103.jpg",
+        },
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/v2.2/films"
+        assert request.headers["X-API-KEY"] == "kp-test-key"
+        captured.append((request.url.path, dict(request.url.params)))
+        return httpx.Response(200, json={"items": items, "total": 450, "totalPages": 23})
+
+    client, requests = make_unofficial_client(handler)
+
+    russian = await client.browse(None, page=1, sort="popular", media_type="series", category="russian")
+    params = captured[-1][1]
+    assert params["page"] == "1"
+    assert params["type"] == "TV_SERIES"
+    assert params["order"] == "NUM_VOTE"
+    assert params["countries"] == "34"
+    assert [r["title"] for r in russian["results"]] == ["Мажор"]
+    card = russian["results"][0]
+    assert card["source"] == "kinopoisk"
+    assert card["source_id"] == card["kinopoisk_id"] == 100
+    assert card["media_type"] == "series"
+    assert card["title"] == "Мажор"
+    assert card["original_title"] == "Мажор"
+    assert card["year"] == 2014
+    assert card["is_russian"] is True
+    assert card["origin_country"] == ["RU"]
+    assert card["poster_path"] == "https://kinopoiskapiunofficial.tech/images/posters/kp/100.jpg"
+    assert card["vote_average"] == 7.4
+    assert card["vote_count"] == 5000
+    assert russian["filtered_russian"] is False
+    # The unofficial API is limited to 400 films (20 pages).
+    assert russian["total_pages"] == 20
+    assert russian["total_results"] == 450
+
+    foreign = await client.browse(None, page=2, sort="new", media_type="series", category="foreign")
+    params = captured[-1][1]
+    assert params["page"] == "2"
+    assert params["order"] == "YEAR"
+    assert "countries" not in params
+    assert [r["title"] for r in foreign["results"]] == ["Иностранный сериал"]
+    assert foreign["results"][0]["is_russian"] is False
+    assert foreign["results"][0]["origin_country"] == []
+    assert foreign["filtered_russian"] is True
+
+    movie = await client.browse(None, page=1, sort="rating", media_type="movie", category="all")
+    params = captured[-1][1]
+    assert params["type"] == "FILM"
+    assert params["order"] == "RATING"
+    assert "countries" not in params
+    assert [r["title"] for r in movie["results"]] == ["Не сериал", "Дюна"]
+    assert all(r["media_type"] == "movie" for r in movie["results"])
+    assert movie["filtered_russian"] is True
+
+    found = await client.browse(" мажор ", page=1, sort="rating", media_type="series", category="russian")
+    params = captured[-1][1]
+    assert params["keyword"] == "мажор"
+    assert params["type"] == "TV_SERIES"
+    assert [r["title"] for r in found["results"]] == ["Мажор"]
+    assert found["filtered_russian"] is True
+    assert len(requests) == 4
+
+
+async def test_unofficial_get_series_and_refresh_air_info():
+    today = date.today()
+    past = today - timedelta(days=10)
+    future = today + timedelta(days=5)
+
+    film = {
+        "kinopoiskId": 777,
+        "nameRu": "Слово пацана",
+        "nameEn": "The Boy's Word",
+        "nameOriginal": "Слово пацана. Кровь на асфальте",
+        "type": "TV_SERIES",
+        "year": None,
+        "startYear": 2023,
+        "endYear": 2023,
+        "filmLength": None,
+        "ratingKinopoisk": 8.1,
+        "ratingKinopoiskVoteCount": 12345,
+        "ratingImdb": 7.9,
+        "imdbId": "tt1234567",
+        "posterUrl": "https://kinopoiskapiunofficial.tech/images/posters/kp/777.jpg",
+        "posterUrlPreview": "https://kinopoiskapiunofficial.tech/images/posters/kp_small/777.jpg",
+        "coverUrl": "https://avatars.mds.yandex.net/get-ott/777/orig",
+        "countries": [{"country": "Россия"}],
+        "genres": [{"genre": "драма"}],
+        "productionStatus": "COMPLETED",
+        "completed": True,
+        "webUrl": "https://www.kinopoisk.ru/series/777/",
+    }
+    seasons = {
+        "items": [
+            {
+                "number": 2,
+                "episodes": [
+                    {
+                        "seasonNumber": 2,
+                        "episodeNumber": 1,
+                        "nameRu": "Серия 1",
+                        "nameEn": "Episode 1",
+                        "synopsis": "Будущая",
+                        "releaseDate": future.isoformat(),
+                    }
+                ],
+            },
+            {
+                "number": 1,
+                "episodes": [
+                    {
+                        "seasonNumber": 1,
+                        "episodeNumber": 1,
+                        "nameRu": "Первая серия",
+                        "nameEn": None,
+                        "synopsis": "Начало",
+                        "releaseDate": past.isoformat(),
+                    },
+                    {
+                        "seasonNumber": 1,
+                        "episodeNumber": 2,
+                        "nameRu": None,
+                        "nameEn": "Episode 2",
+                        "synopsis": None,
+                        "releaseDate": None,
+                    },
+                ],
+            },
+        ]
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v2.2/films/777":
+            return httpx.Response(200, json=film)
+        if request.url.path == "/api/v2.2/films/777/seasons":
+            return httpx.Response(200, json=seasons)
+        raise AssertionError(f"unexpected request: {request.url}")
+
+    client, requests = make_unofficial_client(handler)
+    data = await client.get_series(777)
+    assert data["source"] == "kinopoisk"
+    assert data["kinopoisk_id"] == 777
+    assert data["tmdb_id"] is None
+    assert data["title"] == "Слово пацана"
+    assert data["original_title"] == "Слово пацана. Кровь на асфальте"
+    assert data["year"] == 2023
+    assert data["first_air_date"] == past.isoformat()
+    assert data["release_date"] == past.isoformat()
+    assert data["status"] == "completed"
+    assert data["status_label"] == "Завершён"
+    assert data["in_production"] is False
+    assert data["genres"] == ["Драма"]
+    assert data["vote_average"] == 8.1
+    assert data["vote_count"] == 12345
+    assert data["poster_path"] == "https://kinopoiskapiunofficial.tech/images/posters/kp/777.jpg"
+    assert data["backdrop_path"] == "https://avatars.mds.yandex.net/get-ott/777/orig"
+    assert data["homepage"] == "https://www.kinopoisk.ru/series/777/"
+    assert data["number_of_seasons"] == 2
+    assert data["number_of_episodes"] == 3
+    assert [s["season_number"] for s in data["seasons"]] == [1, 2]
+    assert data["seasons"][0]["episode_count"] == 2
+    assert [ep["episode_number"] for ep in data["seasons"][0]["episodes"]] == [1, 2]
+    assert data["seasons"][0]["episodes"][1]["name"] == "Episode 2"
+    assert data["metadata"]["season_episode_counts"] == {"1": 2, "2": 1}
+    assert [ep["air_date"] for ep in data["seasons"][0]["episodes"]] == [past.isoformat(), None]
+    assert [ep["air_date"] for ep in data["seasons"][1]["episodes"]] == [future.isoformat()]
+    assert data["next_episode_to_air"]["season_number"] == 2
+    assert data["next_episode_to_air"]["episode_number"] == 1
+    assert data["last_episode_to_air"]["season_number"] == 1
+    assert data["last_episode_to_air"]["episode_number"] == 1
+    assert len(requests) == 2
+
+    # Cached card does not hit the API.
+    cached = await client.get_series(777)
+    assert cached["title"] == "Слово пацана"
+    assert len(requests) == 2
+
+    air = await client.refresh_air_info(777)
+    assert len(requests) == 4
+    assert air["next_episode_to_air"]["air_date"] == future.isoformat()
+    assert air["season_episode_counts"] == {"1": 2, "2": 1}
+    assert air["status"] == "completed"
+
+
+async def test_unofficial_movie_card_and_404_messages():
+    film = {
+        "kinopoiskId": 900,
+        "nameRu": "Дюна",
+        "nameEn": "Dune",
+        "nameOriginal": "Dune",
+        "type": "FILM",
+        "year": 2021,
+        "filmLength": 155,
+        "ratingKinopoisk": 8.0,
+        "ratingKinopoiskVoteCount": 90000,
+        "posterUrl": "https://kinopoiskapiunofficial.tech/images/posters/kp/900.jpg",
+        "coverUrl": "https://avatars.mds.yandex.net/get-ott/900/orig",
+        "countries": [{"country": "США"}],
+        "genres": [{"genre": "фантастика"}],
+        "productionStatus": "COMPLETED",
+        "completed": True,
+    }
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested.append(request.url.path)
+        if request.url.path == "/api/v2.2/films/900":
+            return httpx.Response(200, json=film)
+        if request.url.path == "/api/v2.2/films/901":
+            return httpx.Response(404, json={"message": "not found"})
+        raise AssertionError(f"unexpected request: {request.url}")
+
+    client, _ = make_unofficial_client(handler)
+    data = await client.get_series(900, media_type="movie")
+    assert requested == ["/api/v2.2/films/900"]
+    assert data["media_type"] == "movie"
+    assert data["title"] == "Дюна"
+    assert data["runtime"] == 155
+    assert data["seasons"] == []
+    assert data["number_of_seasons"] == 0
+    assert data["number_of_episodes"] == 0
+    assert data["is_russian"] is False
+    assert data["homepage"] == "https://www.kinopoisk.ru/film/900/"
+    assert data["metadata"]["runtime"] == 155
+    assert data["metadata"]["season_episode_counts"] == {}
+    assert data["status"] == "completed"
+    assert data["status_label"] == "Завершён"
+
+    with pytest.raises(KinopoiskError) as exc:
+        await client.get_series(901, media_type="movie")
+    assert exc.value.status_code == 404
+    assert exc.value.message == "Фильм не найден в Кинопоиске."
+
+    with pytest.raises(KinopoiskError) as exc:
+        await client.get_series(901, media_type="series")
+    assert exc.value.status_code == 404
+    assert exc.value.message == "Сериал не найден в Кинопоиске."
+
+
+async def test_unofficial_seasons_failure_keeps_card():
+    film = {
+        "kinopoiskId": 888,
+        "nameRu": "Мажор",
+        "nameEn": "Major",
+        "nameOriginal": "Мажор",
+        "type": "TV_SERIES",
+        "startYear": 2014,
+        "ratingKinopoisk": 7.4,
+        "countries": [{"country": "Россия"}],
+        "genres": [{"genre": "драма"}],
+        "productionStatus": "COMPLETED",
+        "completed": True,
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v2.2/films/888":
+            return httpx.Response(200, json=film)
+        assert request.url.path == "/api/v2.2/films/888/seasons"
+        return httpx.Response(500, json={"message": "internal"})
+
+    client, _ = make_unofficial_client(handler)
+    data = await client.get_series(888)
+    assert data["title"] == "Мажор"
+    assert data["seasons"] == []
+    assert data["number_of_seasons"] == 0
+    assert data["number_of_episodes"] == 0
+    assert data["next_episode_to_air"] is None

@@ -87,12 +87,20 @@ def test_image_proxy_serves_cached_image_with_public_cache_headers(
     assert r3.status_code == 200
     assert calls[-1] == yandex
 
+    kp_poster = "https://kinopoiskapiunofficial.tech/images/posters/kp/301.jpg"
+    r4 = client.get("/api/images", params={"path": kp_poster})
+    assert r4.status_code == 200
+    assert calls[-1] == kp_poster
+
     # SSRF attempts are rejected before any network request.
     before = len(calls)
     for bad in (
         "http://127.0.0.1:8080/secret.jpg",
         "http://169.254.169.254/latest/meta-data/",
         "https://image.tmdb.org.evil.example/poster.jpg",
+        "https://kinopoiskapiunofficial.tech.evil.example/poster.jpg",
+        "https://evilkinopoiskapiunofficial.tech/poster.jpg",
+        "https://notyandex.net/poster.jpg",
         "file:///etc/passwd",
         "data:image/png;base64,AAAA",
     ):

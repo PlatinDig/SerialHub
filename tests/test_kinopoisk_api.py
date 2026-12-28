@@ -451,3 +451,57 @@ def test_monitor_metadata_merge_preserves_dates_and_episode_details(
     assert episodes[0]["name"] == "Серия 1"
     assert sub["next_episode"]["episode_number"] == 2
     assert sub["next_episode"]["air_date"] == next_date
+
+
+# ---------------------------------------------------------------------------
+# Kinopoisk API Unofficial settings
+# ---------------------------------------------------------------------------
+
+
+def test_kinopoisk_api_variant_setting_and_test_override(client, fake_kinopoisk):
+    values = client.get("/api/settings").json()["values"]
+    assert values["kinopoisk_api"] == "poiskkino"
+
+    r = client.put(
+        "/api/settings",
+        json={
+            "kinopoisk_api": "kinopoiskapiunofficial",
+            "kinopoisk_base_url": "https://kinopoiskapiunofficial.tech",
+            "kinopoisk_api_key": "unofficial-key",
+        },
+    )
+    assert r.status_code == 200
+    values = r.json()["values"]
+    assert values["kinopoisk_api"] == "kinopoiskapiunofficial"
+    assert values["kinopoisk_base_url"] == "https://kinopoiskapiunofficial.tech"
+    assert values["kinopoisk_api_key_set"] is True
+
+    for patch in (
+        {"kinopoisk_api": "unknown"},
+        {"kinopoisk_base_url": "ftp://kinopoiskapiunofficial.tech"},
+    ):
+        r = client.put("/api/settings", json=patch)
+        assert r.status_code == 422
+
+    # Unsave-test overrides may switch the API variant without saving it.
+    before_calls = fake_kinopoisk.test_calls
+    r = client.post(
+        "/api/settings/test",
+        json={
+            "service": "kinopoisk",
+            "overrides": {
+                "kinopoisk_api_key": "tmp-key",
+                "kinopoisk_base_url": "https://kinopoiskapiunofficial.tech",
+                "kinopoisk_api": "kinopoiskapiunofficial",
+            },
+        },
+    )
+    assert r.status_code == 200
+    assert r.json()["ok"] is True
+    assert fake_kinopoisk.test_calls == before_calls + 1
+
+    r = client.post(
+        "/api/settings/test",
+        json={"service": "kinopoisk", "overrides": {"kinopoisk_api": "bad"}},
+    )
+    assert r.status_code == 422

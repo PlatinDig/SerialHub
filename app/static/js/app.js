@@ -1,6 +1,6 @@
 /* СериалХаб — точка входа: роутер, опрос состояния, каркас */
 
-import { api, esc, hydrateIcons, icon, hasOpenModal, toast } from "./core.js?v=1.4.5";
+import { api, esc, hydrateIcons, icon, hasOpenModal, toast } from "./core.js?v=1.5.0";
 import {
   emit,
   refreshSettings,
@@ -10,12 +10,12 @@ import {
   runCheckAll,
   state,
   updateChrome,
-} from "./store.js?v=1.4.5";
-import { registerOverview } from "./overview.js?v=1.4.5";
-import { registerCatalogViews } from "./catalog.js?v=1.4.5";
-import { registerSubscriptions } from "./subscriptions.js?v=1.4.5";
-import { registerJournal } from "./journal.js?v=1.4.5";
-import { registerSettings } from "./settings.js?v=1.4.5";
+} from "./store.js?v=1.5.0";
+import { registerOverview } from "./overview.js?v=1.5.0";
+import { registerCatalogViews } from "./catalog.js?v=1.5.0";
+import { registerSubscriptions } from "./subscriptions.js?v=1.5.0";
+import { registerJournal } from "./journal.js?v=1.5.0";
+import { registerSettings } from "./settings.js?v=1.5.0";
 
 const routes = new Map();
 
@@ -256,12 +256,20 @@ window.addEventListener("serialhub-unauthorized", () => {
   showLogin("Сессия истекла. Войдите снова.");
 });
 
-/* Broken poster images fall back to the placeholder; CSP forbids inline onerror handlers. */
+/* Images first retry the direct host URL (when the same-origin cache proxy errors),
+ * then fall back to the poster placeholder; CSP forbids inline onerror handlers. */
 window.addEventListener(
   "error",
   (event) => {
     const target = event.target;
-    if (target && target.tagName === "IMG") target.remove();
+    if (!target || target.tagName !== "IMG") return;
+    const fallback = target.dataset?.fallback;
+    if (fallback && target.dataset.fallbackApplied !== "1") {
+      target.dataset.fallbackApplied = "1";
+      target.src = fallback;
+      return;
+    }
+    target.remove();
   },
   true,
 );

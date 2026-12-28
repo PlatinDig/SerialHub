@@ -22,6 +22,7 @@ from .release_parser import (
     release_matches,
     resolve_release_ranges,
 )
+from .images import ImageCacheError, ImageCacheService
 from .kinopoisk import KinopoiskClient, KinopoiskError
 from .jellyfin import (
     JellyfinClient,
@@ -262,6 +263,7 @@ class MonitorService:
         tmdb: TMDBClient,
         kinopoisk: KinopoiskClient | None = None,
         jellyfin: JellyfinClient | None = None,
+        images: ImageCacheService | None = None,
     ):
         self.db = db
         self.settings = settings
@@ -269,6 +271,7 @@ class MonitorService:
         self.tmdb = tmdb
         self.kinopoisk = kinopoisk
         self.jellyfin = jellyfin
+        self.images = images
         self.lock = asyncio.Lock()
         self._jellyfin_lock = asyncio.Lock()
         self._jellyfin_tasks: set[asyncio.Task[Any]] = set()
@@ -438,6 +441,7 @@ class MonitorService:
 
     async def _load_jellyfin_details(self, sub: dict[str, Any]) -> dict[str, Any] | None:
         source = self._sub_source(sub)
+        media_type = sub.get("media_type") or "series"
         try:
             if (
                 source == "kinopoisk"
@@ -445,9 +449,13 @@ class MonitorService:
                 and self.kinopoisk is not None
                 and self.kinopoisk.is_configured()
             ):
-                return await self.kinopoisk.get_series(int(sub["kinopoisk_id"]))
+                return await self.kinopoisk.get_series(
+                    int(sub["kinopoisk_id"]), media_type=media_type
+                )
             if source == "tmdb" and sub.get("tmdb_id") and self.tmdb.is_configured():
-                return await self.tmdb.get_series(int(sub["tmdb_id"]))
+                return await self.tmdb.get_series(
+                    int(sub["tmdb_id"]), media_type=media_type
+                )
         except (TMDBError, KinopoiskError) as exc:
             logger.info("Jellyfin metadata refresh failed for %s: %s", sub.get("title"), exc.message)
         except asyncio.CancelledError:
@@ -462,13 +470,16 @@ class MonitorService:
         details: dict[str, Any] | None,
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         meta = copy.deepcopy(sub.get("metadata") or {})
-        seasons = compact_seasons(details)
+        is_movie = (sub.get("media_type") or "series") == "movie"
+        seasons = [] if is_movie else compact_seasons(details)
         if not details:
-            return {**sub, "metadata": meta}, list(meta.get("seasons") or [])
+            return {**sub, "metadata": meta}, ([] if is_movie else list(meta.get("seasons") or []))
         for key in (
             "overview",
             "genres",
             "first_air_date",
+            "release_date",
+            "runtime",
             "backdrop_path",
             "vote_average",
             "status",
@@ -479,7 +490,9 @@ class MonitorService:
             if value in (None, "", []):
                 continue
             meta[key] = localize_genres(value) if key == "genres" else value
-        if seasons:
+        if is_movie:
+            meta["seasons"] = []
+        elif seasons:
             meta["seasons"] = seasons
         else:
             seasons = list(meta.get("seasons") or [])
@@ -528,6 +541,8 @@ class MonitorService:
                 raise SubscriptionNotFoundError("Подписка не найдена")
             downloads = self.db.list_downloads(sub_id)
             match_sub = {**sub, "downloads": downloads}
+            media_type = sub.get("media_type") or "series"
+            is_movie = media_type == "movie"
 
             def remember(payload: dict[str, Any]) -> None:
                 meta = copy.deepcopy(sub.get("metadata") or {})
@@ -555,7 +570,10 @@ class MonitorService:
 
                 matched: list[dict[str, Any]] = []
                 for attempt in range(max(1, int(attempts))):
-                    items = await self.jellyfin.list_series()
+                    if is_movie:
+                        items = await self.jellyfin.list_movies()
+                    else:
+                        items = await self.jellyfin.list_series()
                     matched = match_series_items(items, match_sub)
                     if matched:
                         break
@@ -563,7 +581,10 @@ class MonitorService:
                         await asyncio.sleep(delay)
                 if not matched:
                     error = (
-                        "Сериал пока не найден в библиотеке Jellyfin. Убедитесь, что папка загрузок "
+                        "Фильм пока не найден в библиотеке Jellyfin. Убедитесь, что папка загрузок "
+                        "добавлена в медиатеку «Фильмы», и запустите сканирование."
+                        if is_movie
+                        else "Сериал пока не найден в библиотеке Jellyfin. Убедитесь, что папка загрузок "
                         "добавлена в медиатеку «Сериалы», и запустите сканирование."
                     )
                     previous = (sub.get("metadata") or {}).get("jellyfin") or {}
@@ -597,9 +618,17 @@ class MonitorService:
                         image_cache[key] = None
                         return None
                     try:
-                        data_and_type = await self.jellyfin.download_image(url)
-                    except JellyfinError as exc:
-                        warnings.append(f"{label} не загружен: {exc.message}")
+                        if self.images is not None:
+                            data_and_type = await self.images.get(
+                                value,
+                                size=size,
+                                fetcher=lambda target: self.jellyfin.download_image(target),
+                            )
+                        else:
+                            data_and_type = await self.jellyfin.download_image(url)
+                    except (JellyfinError, ImageCacheError) as exc:
+                        message = getattr(exc, "message", None) or str(exc)
+                        warnings.append(f"{label} не загружен: {message}")
                         image_cache[key] = None
                         return None
                     image_cache[key] = data_and_type
@@ -626,7 +655,7 @@ class MonitorService:
                 if series_poster and series_poster != (season_poster_path or ""):
                     candidates.append((series_poster, "Постер", False))
                 if not candidates:
-                    warnings.append("Постер не задан у сериала.")
+                    warnings.append("Постер не задан у фильма." if is_movie else "Постер не задан у сериала.")
 
                 poster_bytes: bytes | None = None
                 poster_type = ""
@@ -670,10 +699,11 @@ class MonitorService:
                     )
 
                     season_items: list[dict[str, Any]] = []
-                    try:
-                        season_items = await self.jellyfin.list_seasons(item_id)
-                    except JellyfinError as exc:
-                        warnings.append(f"Сезоны Jellyfin не получены: {exc.message}")
+                    if not is_movie:
+                        try:
+                            season_items = await self.jellyfin.list_seasons(item_id)
+                        except JellyfinError as exc:
+                            warnings.append(f"Сезоны Jellyfin не получены: {exc.message}")
                     for season_item in season_items:
                         season_id = str(season_item.get("Id") or season_item.get("id") or "").strip()
                         number = self._as_int(
@@ -705,10 +735,11 @@ class MonitorService:
                                 )
 
                     episode_items: list[dict[str, Any]] = []
-                    try:
-                        episode_items = await self.jellyfin.list_episodes(item_id)
-                    except JellyfinError as exc:
-                        warnings.append(f"Серии Jellyfin не получены: {exc.message}")
+                    if not is_movie:
+                        try:
+                            episode_items = await self.jellyfin.list_episodes(item_id)
+                        except JellyfinError as exc:
+                            warnings.append(f"Серии Jellyfin не получены: {exc.message}")
                     for episode_item in episode_items:
                         episode_id = str(episode_item.get("Id") or episode_item.get("id") or "").strip()
                         season_number = self._as_int(episode_item.get("ParentIndexNumber"))
@@ -858,16 +889,23 @@ class MonitorService:
         provider: str,
         provider_id: int | None,
         search_query: str,
+        media_type: str = "series",
     ) -> dict[str, Any] | None:
         subs = self.db.list_subscriptions()
         if provider_id is not None:
             id_field = "kinopoisk_id" if provider == "kinopoisk" else "tmdb_id"
             for sub in subs:
-                if self._sub_source(sub) == provider and sub.get(id_field) == provider_id:
+                if (
+                    self._sub_source(sub) == provider
+                    and sub.get(id_field) == provider_id
+                    and (sub.get("media_type") or "series") == media_type
+                ):
                     return sub
             return None
         normalized = normalize_text(search_query)
         for sub in subs:
+            if (sub.get("media_type") or "series") != media_type:
+                continue
             candidates = {
                 normalize_text(sub.get("search_query") or ""),
                 normalize_text(sub.get("title") or ""),
@@ -895,27 +933,38 @@ class MonitorService:
                 else "tmdb"
             )
         provider_id = data.get("kinopoisk_id") if provider == "kinopoisk" else data.get("tmdb_id")
+        media_type = data.get("media_type") or "series"
+        if media_type not in {"series", "movie"}:
+            media_type = "series"
+        is_movie = media_type == "movie"
         search_query = (data.get("search_query") or data.get("title") or "").strip()
         title = (data.get("title") or search_query).strip()
         if not title:
-            raise MonitorError("Не указано название сериала")
+            raise MonitorError("Не указано название фильма" if is_movie else "Не указано название сериала")
         if release and not search_query:
             search_query = title
 
         async with self.lock:
-            existing = self._find_existing(provider, provider_id, search_query)
+            existing = self._find_existing(provider, provider_id, search_query, media_type)
             if existing and release is not None:
                 sub = await self._add_release_to_existing_locked(existing, release)
                 return sub, False, None
             if existing and release is None:
-                raise DuplicateSubscriptionError("Этот сериал уже отслеживается")
+                raise DuplicateSubscriptionError(
+                    "Этот фильм уже отслеживается" if is_movie else "Этот сериал уже отслеживается"
+                )
 
-            parsed_seasons = release.parsed.seasons if release else []
+            parsed_seasons = release.parsed.seasons if (release and not is_movie) else []
             seasons = data.get("seasons")
-            if seasons is None:
+            if is_movie:
+                seasons = []
+            elif seasons is None:
                 seasons = parsed_seasons
-            seasons = sorted({int(s) for s in seasons if int(s) >= 1})
+            seasons = sorted({int(s) for s in (seasons or []) if int(s) >= 1})
 
+            metadata = copy.deepcopy(data.get("metadata") or {})
+            if is_movie:
+                metadata.setdefault("media_type", "movie")
             sub = self.db.create_subscription(
                 {
                     "title": title,
@@ -923,6 +972,7 @@ class MonitorService:
                     "tmdb_id": data.get("tmdb_id") if provider == "tmdb" else None,
                     "kinopoisk_id": data.get("kinopoisk_id") if provider == "kinopoisk" else None,
                     "metadata_source": provider,
+                    "media_type": media_type,
                     "year": data.get("year"),
                     "poster_path": data.get("poster_path"),
                     "search_query": search_query or title,
@@ -930,10 +980,16 @@ class MonitorService:
                     "quality": quality,
                     "min_seeders": min_seeders,
                     "monitored": bool(data.get("monitored", True)),
-                    "metadata": data.get("metadata") or {},
+                    "metadata": metadata,
                 }
             )
-            self.db.add_event("subscribe", f"Сериал добавлен в отслеживание: «{title}»", sub["id"])
+            self.db.add_event(
+                "subscribe",
+                f"Фильм добавлен в отслеживание: «{title}»"
+                if is_movie
+                else f"Сериал добавлен в отслеживание: «{title}»",
+                sub["id"],
+            )
 
             if release is not None:
                 try:
@@ -950,7 +1006,7 @@ class MonitorService:
             return sub, True, summary
 
     async def _add_release_to_existing_locked(self, sub: dict[str, Any], release: Release) -> dict[str, Any]:
-        parsed_seasons = set(release.parsed.seasons)
+        parsed_seasons = set() if (sub.get("media_type") or "series") == "movie" else set(release.parsed.seasons)
         if parsed_seasons:
             if sub["seasons"]:  # [] means all seasons, keep it that way
                 merged = sorted(set(sub["seasons"]) | parsed_seasons)
@@ -995,11 +1051,16 @@ class MonitorService:
         # therefore Jellyfin) sees the real release name instead.
         fetch_url = magnet_with_title(fetch_url, release.title) or fetch_url
 
-        resolved = (
-            [list(map(int, r)) for r in resolved_ranges]
-            if resolved_ranges is not None
-            else resolve_release_ranges(release.parsed, sub.get("metadata") or {})
-        )
+        media_type = sub.get("media_type") or "series"
+        is_movie = media_type == "movie"
+        if is_movie:
+            resolved: list[list[int]] = []
+        else:
+            resolved = (
+                [list(map(int, r)) for r in resolved_ranges]
+                if resolved_ranges is not None
+                else resolve_release_ranges(release.parsed, sub.get("metadata") or {})
+            )
 
         cfg = self.settings.effective()
         base_tags = str(cfg.get("qbittorrent_tags") or "")
@@ -1053,7 +1114,22 @@ class MonitorService:
             self.db.update_download(download["id"], qbit_fields)
             download = self.db.get_download(download["id"]) or download
 
-        if resolved:
+        if is_movie:
+            current = self.db.get_subscription(sub_id) or sub
+            meta = copy.deepcopy(current.get("metadata") or {})
+            meta["movie_downloaded"] = True
+            meta["movie_download_id"] = download["id"]
+            self.db.update_subscription(
+                sub_id,
+                {
+                    "metadata": meta,
+                    "last_status": "ok",
+                    "last_error": None,
+                    "last_checked_at": added_at,
+                },
+            )
+            sub["metadata"] = meta
+        elif resolved:
             current = self.db.get_subscription(sub_id) or sub
             covered = add_coverage(current.get("covered") or {}, resolved)
             self.db.update_subscription(
@@ -1066,7 +1142,11 @@ class MonitorService:
                 sub_id, {"last_status": "ok", "last_error": None, "last_checked_at": added_at}
             )
 
-        episode_label = format_ranges(resolved) if resolved else "без разбивки по сериям"
+        episode_label = (
+            format_ranges(resolved)
+            if resolved
+            else ("фильм" if is_movie else "без разбивки по сериям")
+        )
         self.db.add_event(
             "grab",
             f"Добавлено в qBittorrent: «{release.title}» — {episode_label}, {format_size(release.size_bytes)}",
@@ -1123,6 +1203,8 @@ class MonitorService:
                     by_tag[clean_tag] = torrent
 
         new_covered = add_coverage({}, new_ranges) if new_ranges else {}
+        sub = self.db.get_subscription(sub_id) or {}
+        is_movie = (sub.get("media_type") or "series") == "movie"
         to_delete: list[tuple[dict[str, Any], str]] = []
         for old in old_downloads:
             old_hash = str(old.get("info_hash") or "").lower()
@@ -1140,9 +1222,12 @@ class MonitorService:
             completed = state in JELLYFIN_COMPLETED_STATES
             old_episodes = old.get("episodes") or []
             covered = bool(
-                new_ranges
-                and old_episodes
-                and not missing_ranges(old_episodes, new_covered)
+                is_movie
+                or (
+                    new_ranges
+                    and old_episodes
+                    and not missing_ranges(old_episodes, new_covered)
+                )
             )
             if not completed and not covered:
                 continue
@@ -1216,6 +1301,7 @@ class MonitorService:
         # 1. Refresh air dates / next episode from the metadata provider (best effort).
         if refresh_meta:
             source = self._sub_source(sub)
+            media_type = sub.get("media_type") or "series"
             air = None
             try:
                 if (
@@ -1224,9 +1310,13 @@ class MonitorService:
                     and self.kinopoisk is not None
                     and self.kinopoisk.is_configured()
                 ):
-                    air = await self.kinopoisk.refresh_air_info(int(sub["kinopoisk_id"]))
+                    air = await self.kinopoisk.refresh_air_info(
+                        int(sub["kinopoisk_id"]), media_type=media_type
+                    )
                 elif source == "tmdb" and sub.get("tmdb_id") and self.tmdb.is_configured():
-                    air = await self.tmdb.refresh_air_info(int(sub["tmdb_id"]))
+                    air = await self.tmdb.refresh_air_info(
+                        int(sub["tmdb_id"]), media_type=media_type
+                    )
             except (TMDBError, KinopoiskError) as exc:
                 logger.info("Metadata refresh failed for %s: %s", title, exc.message)
             if air:
@@ -1240,6 +1330,10 @@ class MonitorService:
                 last = air.get("last_episode_to_air")
                 meta["last_episode_to_air"] = last or meta.get("last_episode_to_air")
                 meta["status_label"] = air.get("status_label") or meta.get("status_label")
+                for extra_key in ("overview", "vote_average", "backdrop_path", "runtime"):
+                    extra_value = air.get(extra_key)
+                    if extra_value not in (None, "", []):
+                        meta[extra_key] = extra_value
                 air_counts = air.get("season_episode_counts")
                 if isinstance(air_counts, dict) and air_counts:
                     counts = dict(meta.get("season_episode_counts") or {})
@@ -1321,6 +1415,9 @@ class MonitorService:
 
         names = [name for name in (sub.get("search_query"), title, sub.get("original_title")) if name]
         metadata = sub.get("metadata") or {}
+        media_type = sub.get("media_type") or "series"
+        is_movie = media_type == "movie"
+        movie_covered = is_movie and bool(metadata.get("movie_downloaded"))
         wanted_seasons = set(sub.get("seasons") or [])
         wanted_quality = sub.get("quality") or "1080p"
         min_seeders = int(sub.get("min_seeders") or 0)
@@ -1334,6 +1431,11 @@ class MonitorService:
             if release.seeders < min_seeders:
                 continue
             if wanted_quality != "any" and release.quality != wanted_quality:
+                continue
+            if is_movie:
+                if movie_covered:
+                    continue
+                candidates.append((release, []))
                 continue
             if not release.parsed.known:
                 continue
@@ -1379,6 +1481,11 @@ class MonitorService:
                 if key in tried:
                     continue
                 tried.add(key)
+                if is_movie:
+                    if bool((sub.get("metadata") or {}).get("movie_downloaded")):
+                        break
+                    chosen = (release, [])
+                    break
                 if missing_ranges(resolved, covered):
                     chosen = (release, resolved)
                     break
@@ -1388,6 +1495,8 @@ class MonitorService:
             try:
                 download = await self._grab_release_locked(sub, release, resolved_ranges=resolved)
                 grabbed.append(download)
+                if is_movie:
+                    break
                 covered = add_coverage(covered, resolved)
                 sub["covered"] = covered
             except AlreadyDownloadedError:
@@ -1408,8 +1517,18 @@ class MonitorService:
             note = warnings[0]["message"] if warnings else None
             self.db.update_subscription(sub_id, {"last_checked_at": now, "last_status": "ok", "last_error": note})
             if manual and not grabbed:
-                self.db.add_event("info", f"Проверено: новых серий для «{title}» не найдено", sub_id)
-            message = note or ("Добавлено раздач: " + str(len(grabbed)) if grabbed else "Новых серий нет")
+                self.db.add_event(
+                    "info",
+                    f"Проверено: новых раздач фильма «{title}» не найдено"
+                    if is_movie
+                    else f"Проверено: новых серий для «{title}» не найдено",
+                    sub_id,
+                )
+            message = note or (
+                "Добавлено раздач: " + str(len(grabbed))
+                if grabbed
+                else ("Новых раздач фильма нет" if is_movie else "Новых серий нет")
+            )
 
         return {
             "subscription_id": sub_id,

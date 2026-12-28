@@ -1,7 +1,7 @@
 /* СериалХаб — экран «Настройки» */
 
-import { api, esc, icon, setLoading, toast } from "./core.js?v=1.4.5";
-import { on, refreshSettings, refreshStatus, state, updateChrome } from "./store.js?v=1.4.5";
+import { api, esc, icon, setLoading, toast } from "./core.js?v=1.5.0";
+import { on, refreshSettings, refreshStatus, state, updateChrome } from "./store.js?v=1.5.0";
 
 export function registerSettings(register) {
   register("settings", {
@@ -131,7 +131,7 @@ function asideHtml(status) {
       <div class="panel-head"><h2 class="panel-title">Как это работает</h2></div>
       <div class="aside-list">
         <div class="aside-tip"><strong>qBittorrent.</strong> Включите WebUI: «Настройки → Веб-интерфейс». В qBittorrent 5.2+ можно вместо логина и пароля указать API-ключ (WebUI → API-ключи). Если СериалХаб запущен в Docker, адрес локального qBittorrent — <code>http://host.docker.internal:8080</code>, а не <code>localhost</code>.</div>
-        <div class="aside-tip"><strong>Jellyfin.</strong> В медиатеку «Сериалы» добавляйте ту же папку, что указана в «Папке сохранения» (или папку загрузок qBittorrent по умолчанию). Каждая раздача ложится туда отдельной папкой с названием сериала — не выбирайте промежуточную папку вроде «Сериалы» внутри библиотеки, иначе Jellyfin покажет её как сериал. Если указать адрес и API-ключ Jellyfin, СериалХаб после завершения загрузки сам обновит библиотеку и проставит сериалу название, постер, год, описание и жанры.</div>
+        <div class="aside-tip"><strong>Jellyfin.</strong> В медиатеки «Сериалы» и «Фильмы» добавляйте ту же папку, что указана в «Папке сохранения» (или папку загрузок qBittorrent по умолчанию). Каждая раздача ложится туда отдельной папкой с названием сериала или фильма — не выбирайте промежуточную папку вроде «Сериалы» внутри библиотеки, иначе Jellyfin покажет её как сериал. Если указать адрес и API-ключ Jellyfin, СериалХаб после завершения загрузки сам обновит библиотеку и проставит сериалу или фильму название, постер, год, описание и жанры.</div>
         <div class="aside-tip"><strong>TMDB.</strong> Бесплатный ключ выдаётся в личном кабинете <a class="link" href="https://www.themoviedb.org/settings/api" target="_blank" rel="noopener noreferrer">themoviedb.org → API</a>. Подойдёт ключ v3 или токен v4.</div>
         <div class="aside-tip"><strong>Кинопоиск.</strong> Альтернативный источник метаданных. Токен выдаётся в <a class="link" href="https://dashboard.poiskkino.dev" target="_blank" rel="noopener noreferrer">dashboard.poiskkino.dev</a>; запросы идут через API <code>api.poiskkino.dev</code>.</div>
         <div class="aside-tip"><strong>Prowlarr.</strong> Необязателен: если он у вас есть, СериалХаб будет искать раздачи и через него, объединяя результаты с Rutor.</div>
@@ -183,7 +183,7 @@ async function renderSettings(root) {
             ${textField({ name: "qbittorrent_api_key", label: "API-ключ (необязательно)", secret: true, clearable: true, secretSet: qbitApiKeySet, spellcheck: "false", span: true, placeholder: SECRET_PLACEHOLDERS.qbittorrent_api_key, hint: "Если указан, СериалХаб авторизуется по API-ключу (заголовок <code>Authorization: Bearer</code>) без входа по логину и паролю. Ключ создаётся в qBittorrent 5.2+: «Настройки → WebUI → API-ключи» (или через <code>POST /api/v2/app/rotateAPIKey</code>). Если ключ не подойдёт, используется логин и пароль ниже." })}
             ${textField({ name: "qbittorrent_username", label: "Логин", value: values.qbittorrent_username, placeholder: "admin", autocomplete: "username" })}
             ${textField({ name: "qbittorrent_password", label: "Пароль", secret: true, clearable: true, secretSet: qbitSet, spellcheck: "false", placeholder: SECRET_PLACEHOLDERS.qbittorrent_password })}
-            ${textField({ name: "qbittorrent_save_path", label: "Папка сохранения", value: values.qbittorrent_save_path, placeholder: "Например, /downloads (корень медиатеки Jellyfin)", hint: "Путь на стороне qBittorrent. Должен совпадать с папкой медиатеки Jellyfin (её корнем): каждая раздача сохраняется сюда отдельной папкой с названием сериала. Пусто — папка загрузок qBittorrent по умолчанию (тоже без промежуточной папки «Сериалы»)." })}
+            ${textField({ name: "qbittorrent_save_path", label: "Папка сохранения", value: values.qbittorrent_save_path, placeholder: "Например, /downloads (корень медиатеки Jellyfin)", hint: "Путь на стороне qBittorrent. Должен совпадать с папкой медиатек Jellyfin (её корнем): каждая раздача сохраняется сюда отдельной папкой с названием сериала или фильма. Пусто — папка загрузок qBittorrent по умолчанию (тоже без промежуточной папки «Сериалы»)." })}
             ${textField({ name: "qbittorrent_category", label: "Категория", value: values.qbittorrent_category, placeholder: "Необязательно", hint: "Метка для фильтрации в qBittorrent. Создаётся автоматически, если её ещё нет; на папку сохранения не влияет." })}
             ${textField({ name: "qbittorrent_tags", label: "Дополнительные теги", value: values.qbittorrent_tags, placeholder: "serialhub", span: true, hint: "Через запятую. Тег <code>serialhub</code> добавляется всегда, чтобы отслеживать прогресс." })}
             <div class="field span-2">
@@ -211,7 +211,7 @@ async function renderSettings(root) {
             <div class="settings-section-icon" style="background:var(--blue-soft);color:var(--blue)">${icon("key")}</div>
             <div>
               <h2>TMDB</h2>
-              <p>Каталог российских сериалов, постеры, описания, сезоны и даты выхода новых серий.</p>
+              <p>Каталог российских и иностранных сериалов и фильмов, постеры, описания, сезоны и даты выхода новых серий.</p>
             </div>
           </div>
           <div class="form-grid">
@@ -225,7 +225,7 @@ async function renderSettings(root) {
             <div class="settings-section-icon" style="background:var(--amber-soft);color:var(--amber)">${icon("film")}</div>
             <div>
               <h2>Кинопоиск</h2>
-              <p>Альтернативный источник метаданных: каталог российских сериалов, постеры, сезоны, серии и даты выхода.</p>
+              <p>Альтернативный источник метаданных: каталог российских и иностранных сериалов и фильмов, постеры, сезоны, серии и даты выхода.</p>
             </div>
           </div>
           <div class="form-grid">
@@ -240,12 +240,12 @@ async function renderSettings(root) {
             <div class="settings-section-icon" style="background:var(--green-soft);color:var(--green)">${icon("tv")}</div>
             <div>
               <h2>Jellyfin</h2>
-              <p>Автоматически проставляет скачанным сериалам правильные название, постер, год, описание и жанры в библиотеке Jellyfin.</p>
+              <p>Автоматически проставляет скачанным сериалам и фильмам правильные название, постер, год, описание и жанры в библиотеке Jellyfin.</p>
             </div>
           </div>
           <div class="form-grid">
             ${textField({ name: "jellyfin_url", label: "Адрес Jellyfin", value: values.jellyfin_url, placeholder: "http://localhost:8096", span: true, hint: "Полный URL с <code>http://</code> или <code>https://</code>. В Docker для Jellyfin на том же хосте используйте <code>http://host.docker.internal:8096</code>." })}
-            ${textField({ name: "jellyfin_api_key", label: "API-ключ", secret: true, clearable: true, secretSet: jellyfinSet, placeholder: SECRET_PLACEHOLDERS.jellyfin_api_key, span: true, hint: "Создайте в Jellyfin: <strong>Dashboard → API Keys → +</strong>, затем скопируйте ключ сюда. Когда загрузка завершится, СериалХаб обновит библиотеку Jellyfin и применит метаданные; для уже скачанных сериалов нажмите кнопку «Jellyfin» в карточке подписки." })}
+            ${textField({ name: "jellyfin_api_key", label: "API-ключ", secret: true, clearable: true, secretSet: jellyfinSet, placeholder: SECRET_PLACEHOLDERS.jellyfin_api_key, span: true, hint: "Создайте в Jellyfin: <strong>Dashboard → API Keys → +</strong>, затем скопируйте ключ сюда. Когда загрузка завершится, СериалХаб обновит библиотеку Jellyfin и применит метаданные; для уже скачанных сериалов и фильмов нажмите кнопку «Jellyfin» в карточке подписки." })}
           </div>
           <div style="margin-top:18px">${testRow("jellyfin", "Проверить Jellyfin")}</div>
         </section>
@@ -259,7 +259,7 @@ async function renderSettings(root) {
             </div>
           </div>
           <div class="form-grid">
-            ${textField({ name: "rutor_base_url", label: "Адрес Rutor", value: values.rutor_base_url, placeholder: "https://rutor.info", span: true, hint: "Поиск идёт по категории «Наши сериалы». Если домен заблокирован, укажите рабочее зеркало." })}
+            ${textField({ name: "rutor_base_url", label: "Адрес Rutor", value: values.rutor_base_url, placeholder: "https://rutor.info", span: true, hint: "Поиск идёт по всем разделам Rutor (сериалы и фильмы). Если домен заблокирован, укажите рабочее зеркало." })}
             ${textField({ name: "prowlarr_url", label: "Адрес Prowlarr", value: values.prowlarr_url, placeholder: "http://localhost:9696", hint: "Необязательно. Например, http://host.docker.internal:9696 из Docker." })}
             ${textField({ name: "prowlarr_api_key", label: "API-ключ Prowlarr", secret: true, clearable: true, secretSet: prowlarrSet, placeholder: SECRET_PLACEHOLDERS.prowlarr_api_key, hint: "Находится в Prowlarr: Settings → General → API Key." })}
           </div>

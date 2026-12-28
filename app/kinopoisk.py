@@ -60,8 +60,12 @@ _MOVIE_FIELDS = [
     "externalId",
     "seriesLength",
     "totalSeriesLength",
+    "movieLength",
     "networks",
 ]
+
+MEDIA_TYPES = ("series", "movie")
+CATEGORIES = ("russian", "foreign", "all")
 
 _SEASON_FIELDS = [
     "movieId",
@@ -146,6 +150,20 @@ def _is_series_item(item: dict[str, Any]) -> bool:
     return item.get("type") in {"tv-series", "animated-series"}
 
 
+def _matches_media_type(item: dict[str, Any], media_type: str) -> bool:
+    if media_type == "movie":
+        return not _is_series_item(item)
+    return _is_series_item(item)
+
+
+def _matches_category(item: dict[str, Any], category: str) -> bool:
+    if category == "russian":
+        return _is_russian(item)
+    if category == "foreign":
+        return not _is_russian(item)
+    return True
+
+
 def _year_from(item: dict[str, Any]) -> int | None:
     year = item.get("year")
     if year is not None:
@@ -178,24 +196,27 @@ def _capitalize(name: str) -> str:
     return name[:1].upper() + name[1:] if name else name
 
 
-def _card(item: dict[str, Any]) -> dict[str, Any]:
+def _card(item: dict[str, Any], media_type: str = "series") -> dict[str, Any]:
     rating = item.get("rating") or {}
     votes = item.get("votes") or {}
     vote_average = _to_float(rating.get("kp")) if isinstance(rating, dict) else None
     vote_count = _to_int(votes.get("kp")) if isinstance(votes, dict) else 0
     russian = _is_russian(item)
-    return {
+    premiere = _premiere_date(item)
+    card: dict[str, Any] = {
         "source": "kinopoisk",
         "source_id": item.get("id"),
         "kinopoisk_id": item.get("id"),
         "tmdb_id": None,
+        "media_type": media_type,
         "title": item.get("name")
         or item.get("alternativeName")
         or item.get("enName")
         or "Без названия",
         "original_title": item.get("alternativeName") or item.get("enName"),
         "year": _year_from(item),
-        "first_air_date": _premiere_date(item),
+        "first_air_date": premiere,
+        "release_date": premiere,
         "overview": item.get("description") or item.get("shortDescription") or "",
         "poster_path": _image_url(item.get("poster")),
         "backdrop_path": _image_url(item.get("backdrop")),
@@ -204,7 +225,13 @@ def _card(item: dict[str, Any]) -> dict[str, Any]:
         "popularity": float(vote_count),
         "original_language": "ru" if russian else None,
         "origin_country": ["RU"] if russian else [],
+        "is_russian": russian,
     }
+    if media_type == "movie":
+        runtime = _to_int(item.get("movieLength"))
+        if runtime > 0:
+            card["runtime"] = runtime
+    return card
 
 
 class KinopoiskClient:
@@ -252,6 +279,7 @@ class KinopoiskClient:
         params: dict[str, Any] | None = None,
         *,
         client: httpx.AsyncClient | None = None,
+        not_found_message: str = "Сериал не найден в Кинопоиске.",
     ) -> dict[str, Any]:
         key = self._api_key()
         if not key:
@@ -297,7 +325,7 @@ class KinopoiskClient:
                 "Кинопоиск ограничил доступ: проверьте тариф или лимит запросов.", 403
             )
         if response.status_code == 404:
-            raise KinopoiskError("Сериал не найден в Кинопоиске.", 404)
+            raise KinopoiskError(not_found_message, 404)
         if response.status_code == 429:
             raise KinopoiskError(
                 "Кинопоиск временно ограничил частоту запросов. Повторите через минуту.", 429
@@ -370,8 +398,17 @@ class KinopoiskClient:
             pages = page
         return max(1, min(pages, KINOPOISK_MAX_PAGES))
 
-    async def browse(self, query: str | None, page: int = 1, sort: str = "popular") -> dict[str, Any]:
+    async def browse(
+        self,
+        query: str | None,
+        page: int = 1,
+        sort: str = "popular",
+        media_type: str = "series",
+        category: str = "russian",
+    ) -> dict[str, Any]:
         page = max(1, min(int(page), KINOPOISK_MAX_PAGES))
+        media_type = media_type if media_type in MEDIA_TYPES else "series"
+        category = category if category in CATEGORIES else "russian"
         sort = sort if sort in SORT_MAP else "popular"
         if query and query.strip():
             data = await self._get(
@@ -381,7 +418,9 @@ class KinopoiskClient:
             raw = [
                 item
                 for item in (data.get("docs") or [])
-                if isinstance(item, dict) and _is_series_item(item) and _is_russian(item)
+                if isinstance(item, dict)
+                and _matches_media_type(item, media_type)
+                and _matches_category(item, category)
             ]
             if sort == "new":
                 raw.sort(key=lambda item: _year_from(item) or 0, reverse=True)
@@ -390,20 +429,25 @@ class KinopoiskClient:
                     key=lambda item: _to_float((item.get("rating") or {}).get("kp")) or 0.0,
                     reverse=True,
                 )
-            results = [_card(item) for item in raw]
+            results = [_card(item, media_type) for item in raw]
             total_pages = min(max(1, _to_int(data.get("pages")) or 1), KINOPOISK_MAX_PAGES)
             total_results = len(results)
-            filtered = True
+            filtered = category == "russian"
         else:
             params: dict[str, Any] = {
                 "limit": KINOPOISK_PAGE_SIZE,
-                "type": "tv-series",
-                "isSeries": "true",
-                "countries.name": "+Россия",
                 "selectFields": list(_MOVIE_FIELDS),
             }
+            if media_type == "movie":
+                params["type"] = "movie"
+                params["isSeries"] = "false"
+            else:
+                params["type"] = "tv-series"
+                params["isSeries"] = "true"
+            if category == "russian":
+                params["countries.name"] = "+Россия"
             params.update(SORT_MAP[sort])
-            chain_key = f"browse:{sort}"
+            chain_key = f"browse:{media_type}:{category}:{sort}"
             data, chain = await self._movie_page(params, page, chain_key)
             if data is None:
                 return {
@@ -412,18 +456,22 @@ class KinopoiskClient:
                     "page": page,
                     "total_pages": page,
                     "total_results": 0,
-                    "filtered_russian": False,
+                    "filtered_russian": category != "russian",
                     "sort": sort,
+                    "media_type": media_type,
+                    "category": category,
                 }
             raw = [
                 item
                 for item in (data.get("docs") or [])
-                if isinstance(item, dict) and _is_series_item(item)
+                if isinstance(item, dict)
+                and _matches_media_type(item, media_type)
+                and _matches_category(item, category)
             ]
-            results = [_card(item) for item in raw]
+            results = [_card(item, media_type) for item in raw]
             total_pages = self._total_pages(chain, data, page)
             total_results = chain.get("total") or len(results)
-            filtered = False
+            filtered = category != "russian"
         return {
             "source": "kinopoisk",
             "results": results,
@@ -432,6 +480,8 @@ class KinopoiskClient:
             "total_results": total_results,
             "filtered_russian": filtered,
             "sort": sort,
+            "media_type": media_type,
+            "category": category,
         }
 
     async def _fetch_seasons(self, kp_id: int, http: httpx.AsyncClient) -> list[dict[str, Any]]:
@@ -470,15 +520,91 @@ class KinopoiskClient:
             "overview": ep.get("description") or ep.get("enDescription") or "",
         }
 
-    async def get_series(self, kp_id: int, *, use_cache: bool = True) -> dict[str, Any]:
-        cache_key = int(kp_id)
+    async def get_series(
+        self,
+        kp_id: int,
+        *,
+        use_cache: bool = True,
+        media_type: str = "series",
+    ) -> dict[str, Any]:
+        media_type = media_type if media_type in MEDIA_TYPES else "series"
+        cache_key = (media_type, int(kp_id))
         if use_cache and cache_key in self._series_cache:
             cached_at, cached = self._series_cache[cache_key]
             if time.monotonic() - cached_at < 600:
                 return cached
+        not_found = (
+            "Фильм не найден в Кинопоиске."
+            if media_type == "movie"
+            else "Сериал не найден в Кинопоиске."
+        )
         async with httpx.AsyncClient(timeout=self.timeout, transport=self.transport) as http:
-            data = await self._get(f"/v1.5/movie/{cache_key}", client=http)
-            season_docs = await self._fetch_seasons(cache_key, http)
+            data = await self._get(
+                f"/v1.5/movie/{int(kp_id)}",
+                client=http,
+                not_found_message=not_found,
+            )
+            season_docs: list[dict[str, Any]] = []
+            if media_type == "series":
+                season_docs = await self._fetch_seasons(int(kp_id), http)
+
+        genres = localize_genres(
+            _capitalize(str(genre.get("name")))
+            for genre in (data.get("genres") or [])
+            if isinstance(genre, dict) and genre.get("name")
+        )
+        networks_raw = data.get("networks") or {}
+        if isinstance(networks_raw, dict):
+            network_items = networks_raw.get("items") or []
+        elif isinstance(networks_raw, list):
+            network_items = networks_raw
+        else:
+            network_items = []
+        networks = [
+            str(item.get("name"))
+            for item in network_items
+            if isinstance(item, dict) and item.get("name")
+        ]
+        status = str(data.get("status") or "")
+        external_tmdb_id = (
+            (data.get("externalId") or {}).get("tmdb")
+            if isinstance(data.get("externalId"), dict)
+            else None
+        )
+
+        if media_type == "movie":
+            runtime = _to_int(data.get("movieLength")) or None
+            premiere = _premiere_date(data)
+            base = _card(data, "movie")
+            base.update(
+                {
+                    "overview": data.get("description") or data.get("shortDescription") or "",
+                    "first_air_date": premiere,
+                    "release_date": premiere,
+                    "status": status,
+                    "status_label": STATUS_LABELS.get(status, status or "—"),
+                    "in_production": False,
+                    "number_of_seasons": 0,
+                    "number_of_episodes": 0,
+                    "genres": genres,
+                    "networks": networks,
+                    "episode_run_time": [runtime] if runtime else [],
+                    "runtime": runtime,
+                    "seasons": [],
+                    "next_episode_to_air": None,
+                    "last_episode_to_air": None,
+                    "homepage": f"https://www.kinopoisk.ru/film/{int(kp_id)}/",
+                    "external_tmdb_id": external_tmdb_id,
+                    "metadata": {
+                        "season_episode_counts": {},
+                        "season_episode_airdates": {},
+                        "runtime": runtime,
+                        "release_date": premiere,
+                    },
+                }
+            )
+            self._series_cache[cache_key] = (time.monotonic(), base)
+            return base
 
         day = date.today().isoformat()
         counts: dict[str, int] = {}
@@ -571,24 +697,6 @@ class KinopoiskClient:
         next_episode = pick_next_episode(all_episodes, today=date.today())
         last_episode = self._public_episode(aired[-1]) if aired else None
 
-        genres = localize_genres(
-            _capitalize(str(genre.get("name")))
-            for genre in (data.get("genres") or [])
-            if isinstance(genre, dict) and genre.get("name")
-        )
-        networks_raw = data.get("networks") or {}
-        if isinstance(networks_raw, dict):
-            network_items = networks_raw.get("items") or []
-        elif isinstance(networks_raw, list):
-            network_items = networks_raw
-        else:
-            network_items = []
-        networks = [
-            str(item.get("name"))
-            for item in network_items
-            if isinstance(item, dict) and item.get("name")
-        ]
-        status = str(data.get("status") or "")
         series_length = _to_float(data.get("seriesLength"))
         first_air_date = _premiere_date(data) or next(
             (
@@ -604,6 +712,7 @@ class KinopoiskClient:
             {
                 "overview": data.get("description") or data.get("shortDescription") or "",
                 "first_air_date": first_air_date or base.get("first_air_date"),
+                "release_date": first_air_date or base.get("release_date"),
                 "status": status,
                 "status_label": STATUS_LABELS.get(status, status or "—"),
                 "in_production": status in _IN_PRODUCTION_STATUSES,
@@ -615,12 +724,8 @@ class KinopoiskClient:
                 "seasons": seasons,
                 "next_episode_to_air": next_episode,
                 "last_episode_to_air": last_episode,
-                "homepage": f"https://www.kinopoisk.ru/series/{cache_key}/",
-                "external_tmdb_id": (
-                    (data.get("externalId") or {}).get("tmdb")
-                    if isinstance(data.get("externalId"), dict)
-                    else None
-                ),
+                "homepage": f"https://www.kinopoisk.ru/series/{cache_key[1]}/",
+                "external_tmdb_id": external_tmdb_id,
                 "metadata": {
                     "season_episode_counts": counts,
                     "season_episode_airdates": airdates,
@@ -640,13 +745,32 @@ class KinopoiskClient:
             "overview": ep.get("overview") or "",
         }
 
-    async def refresh_air_info(self, kp_id: int) -> dict[str, Any] | None:
+    async def refresh_air_info(
+        self,
+        kp_id: int,
+        *,
+        media_type: str = "series",
+    ) -> dict[str, Any] | None:
         """Refresh next/last episode and status for the monitor.
 
         Kinopoisk's card endpoint has no ready ``next_episode_to_air`` field, so
         we reload the movie with its seasons (bypassing the local cache).
         """
-        details = await self.get_series(int(kp_id), use_cache=False)
+        details = await self.get_series(int(kp_id), use_cache=False, media_type=media_type)
+        if media_type == "movie":
+            return {
+                "next_episode_to_air": None,
+                "last_episode_to_air": None,
+                "status": details.get("status") or "",
+                "status_label": details.get("status_label") or "—",
+                "season_episode_counts": {},
+                "season_episode_airdates": {},
+                "seasons": [],
+                "overview": details.get("overview") or "",
+                "vote_average": details.get("vote_average"),
+                "backdrop_path": details.get("backdrop_path"),
+                "runtime": details.get("runtime"),
+            }
         return {
             "next_episode_to_air": details.get("next_episode_to_air"),
             "last_episode_to_air": details.get("last_episode_to_air"),
@@ -655,4 +779,7 @@ class KinopoiskClient:
             "season_episode_counts": (details.get("metadata") or {}).get("season_episode_counts") or {},
             "season_episode_airdates": (details.get("metadata") or {}).get("season_episode_airdates") or {},
             "seasons": compact_seasons(details),
+            "overview": details.get("overview") or "",
+            "vote_average": details.get("vote_average"),
+            "backdrop_path": details.get("backdrop_path"),
         }

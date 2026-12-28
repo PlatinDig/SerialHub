@@ -1,6 +1,6 @@
 services:
   serialhub:
-    image: platondig/serialhub:1.4.5
+    image: platondig/serialhub:1.5.0
     build: .
     container_name: serialhub
     restart: unless-stopped
@@ -31,6 +31,8 @@ services:
       - ./data:/data
     environment:
       DATABASE_PATH: /data/serialhub.db
+      # Кэш постеров и фонов (файловый, внутри тома ./data).
+      IMAGES_CACHE_PATH: /data/images
       SCHEDULER_ENABLED: "true"
       # Владелец каталога ./data внутри контейнера. Поменяйте, если на хосте
       # каталог принадлежит другому пользователю (например, 1026 на Synology).

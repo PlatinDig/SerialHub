@@ -34,6 +34,7 @@ class SubscribeIn(BaseModel):
     tmdb_id: int | None = Field(default=None, ge=1, le=2_147_483_647)
     kinopoisk_id: int | None = Field(default=None, ge=1, le=2_147_483_647)
     metadata_source: Literal["tmdb", "kinopoisk"] | None = None
+    media_type: Literal["series", "movie"] = "series"
     year: int | None = Field(default=None, ge=1800, le=2200)
     poster_path: str | None = Field(default=None, max_length=1000)
     search_query: str | None = Field(default=None, max_length=300)

@@ -19,7 +19,8 @@ FROM python:3.12-alpine AS runtime
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PATH="/opt/venv/bin:$PATH" \
-    DATABASE_PATH=/data/serialhub.db
+    DATABASE_PATH=/data/serialhub.db \
+    IMAGES_CACHE_PATH=/data/images
 
 # Apply Alpine security updates and remove pip/ensurepip from the runtime.
 # su-exec is used by the entrypoint to drop from root to serialhub.

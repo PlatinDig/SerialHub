@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "СериалХаб"
-APP_VERSION = "1.4.5"
+APP_VERSION = "1.5.0"
 
 QUALITY_VALUES = ("any", "2160p", "1080p", "720p", "sd")
 SECRET_FIELDS = ("qbittorrent_password", "qbittorrent_api_key", "tmdb_api_key", "kinopoisk_api_key", "prowlarr_api_key", "jellyfin_api_key")
@@ -38,7 +38,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 }
 
 # Settings that live in the environment only and are never written to the DB.
-ENV_ONLY_FIELDS = ("database_path", "scheduler_enabled")
+ENV_ONLY_FIELDS = ("database_path", "scheduler_enabled", "images_cache_path")
 
 
 def _env_bool(value: str | None, default: bool) -> bool:
@@ -51,6 +51,7 @@ def _env_bool(value: str | None, default: bool) -> bool:
 class EnvConfig:
     database_path: str = "./data/serialhub.db"
     scheduler_enabled: bool = True
+    images_cache_path: str = "./data/images"
     defaults: dict[str, Any] = field(default_factory=dict)
     auth_password: str = ""
     allowed_hosts: tuple[str, ...] = ()
@@ -94,6 +95,7 @@ class EnvConfig:
                 pass
 
         db_path = env.get("DATABASE_PATH", "./data/serialhub.db")
+        images_path = env.get("IMAGES_CACHE_PATH", "./data/images")
         allowed_hosts = tuple(
             item.strip().lower()
             for item in str(env.get("SERIALHUB_ALLOWED_HOSTS") or "").split(",")
@@ -102,6 +104,7 @@ class EnvConfig:
         return cls(
             database_path=str(Path(db_path).expanduser()),
             scheduler_enabled=_env_bool(env.get("SCHEDULER_ENABLED"), True),
+            images_cache_path=str(Path(images_path).expanduser()),
             defaults=defaults,
             auth_password=str(env.get("SERIALHUB_PASSWORD") or ""),
             allowed_hosts=allowed_hosts,

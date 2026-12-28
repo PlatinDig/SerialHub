@@ -8,10 +8,11 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from .config import APP_NAME, APP_VERSION, QUALITY_VALUES, SECRET_FIELDS, EnvConfig
+from .images import ImageCacheError, ImageCacheService
 from .db import Database, utcnow
 from .monitor import (
     AlreadyDownloadedError,
@@ -56,7 +57,7 @@ from .security import (
     validate_http_url,
 )
 from .settings import SettingsError, SettingsService
-from .tmdb import TMDBClient, TMDBError
+from .tmdb import CATEGORIES, MEDIA_TYPES, TMDBClient, TMDBError
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("serialhub")
@@ -167,6 +168,7 @@ def serialize_subscription(
 ) -> dict[str, Any]:
     own = [serialize_download(d) for d in downloads if d.get("subscription_id") == sub["id"]]
     metadata = sub.get("metadata") or {}
+    media_type = sub.get("media_type") or "series"
     last_checked = sub.get("last_checked_at")
     next_check = None
     if sub.get("monitored") and last_checked:
@@ -183,6 +185,8 @@ def serialize_subscription(
         "kinopoisk_id": sub.get("kinopoisk_id"),
         "metadata_source": sub.get("metadata_source")
         or ("kinopoisk" if sub.get("kinopoisk_id") and not sub.get("tmdb_id") else "tmdb"),
+        "media_type": media_type,
+        "movie_downloaded": bool(metadata.get("movie_downloaded")) if media_type == "movie" else False,
         "year": sub.get("year"),
         "poster_path": sub.get("poster_path"),
         "search_query": sub.get("search_query"),
@@ -221,6 +225,9 @@ def series_metadata(details: dict[str, Any]) -> dict[str, Any]:
             "overview": details.get("overview") or "",
             "networks": details.get("networks") or [],
             "first_air_date": details.get("first_air_date"),
+            "release_date": details.get("release_date") or details.get("first_air_date"),
+            "runtime": details.get("runtime"),
+            "media_type": details.get("media_type") or "series",
             "backdrop_path": details.get("backdrop_path"),
             "vote_average": details.get("vote_average"),
             "seasons": compact_seasons(details),
@@ -280,7 +287,8 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
     tmdb = TMDBClient(settings)
     kinopoisk = KinopoiskClient(settings)
     jellyfin = JellyfinClient(settings)
-    monitor = MonitorService(db, settings, providers, tmdb, kinopoisk, jellyfin)
+    images = ImageCacheService(env.images_cache_path)
+    monitor = MonitorService(db, settings, providers, tmdb, kinopoisk, jellyfin, images=images)
     auth = AuthManager(env.auth_password)
     limiter = RateLimiter()
 
@@ -307,7 +315,7 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
     application = FastAPI(
         title=f"{APP_NAME} API",
         version=APP_VERSION,
-        description="Поиск российских сериалов, скачивание через qBittorrent и авто-докачка новых серий.",
+        description="Поиск российских и иностранных сериалов и фильмов, скачивание через qBittorrent и авто-докачка новых серий.",
         lifespan=lifespan,
     )
     application.state.env = env
@@ -317,6 +325,7 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
     application.state.tmdb = tmdb
     application.state.kinopoisk = kinopoisk
     application.state.jellyfin = jellyfin
+    application.state.images = images
     application.state.monitor = monitor
     application.state.auth = auth
     application.state.limiter = limiter
@@ -377,7 +386,10 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
         headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
         if path not in _DOCS_PATHS and not path.startswith("/docs/"):
             headers.setdefault("Content-Security-Policy", CONTENT_SECURITY_POLICY)
-        if path.startswith("/api/") or path in {"/", "/index.html"}:
+        if path.startswith("/api/"):
+            if path != "/api/images":
+                headers.setdefault("Cache-Control", "no-store")
+        elif path in {"/", "/index.html"}:
             headers.setdefault("Cache-Control", "no-store")
         elif path.startswith("/static/"):
             # Revalidate assets every time: without this browsers keep serving
@@ -673,24 +685,59 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
             )
         return key, client
 
-    def _normalize_catalog_results(key: str, data: dict[str, Any]) -> dict[str, Any]:
+    def _validate_catalog_filters(media_type: str, category: str) -> tuple[str, str]:
+        if media_type not in MEDIA_TYPES:
+            raise HTTPException(
+                status_code=422,
+                detail="Недопустимый тип медиа. Допустимо: series или movie.",
+            )
+        if category not in CATEGORIES:
+            raise HTTPException(
+                status_code=422,
+                detail="Недопустимая категория. Допустимо: russian, foreign или all.",
+            )
+        return media_type, category
+
+    def _normalize_catalog_results(
+        key: str,
+        data: dict[str, Any],
+        *,
+        media_type: str = "series",
+        category: str = "russian",
+    ) -> dict[str, Any]:
         data["source"] = key
         data["provider_label"] = PROVIDER_LABELS[key]
+        data["media_type"] = data.get("media_type") or media_type
+        data["category"] = data.get("category") or category
         for item in data.get("results") or []:
             if not isinstance(item, dict):
                 continue
             item["source"] = key
+            item["media_type"] = item.get("media_type") or data["media_type"]
+            if "is_russian" not in item:
+                countries = item.get("origin_country") or []
+                item["is_russian"] = (
+                    str(item.get("original_language") or "").lower() == "ru"
+                    or "RU" in countries
+                )
             if key == "kinopoisk":
                 item["source_id"] = item.get("source_id") or item.get("kinopoisk_id")
             else:
                 item["source_id"] = item.get("source_id") or item.get("tmdb_id")
         return data
 
-    def _sub_matches_series(sub: dict[str, Any], key: str, series_id: int) -> bool:
+    def _sub_matches_series(
+        sub: dict[str, Any],
+        key: str,
+        series_id: int,
+        media_type: str = "series",
+    ) -> bool:
         source = sub.get("metadata_source") or (
             "kinopoisk" if sub.get("kinopoisk_id") and not sub.get("tmdb_id") else "tmdb"
         )
         if source != key:
+            return False
+        if (sub.get("media_type") or "series") != media_type:
             return False
         id_field = "kinopoisk_id" if key == "kinopoisk" else "tmdb_id"
         return sub.get(id_field) == series_id
@@ -702,31 +749,66 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
         page: int = Query(default=1, ge=1, le=500),
         sort: str = Query(default="popular"),
         source: str | None = Query(default=None),
+        media_type: str = Query(default="series"),
+        category: str = Query(default="russian"),
     ) -> dict[str, Any]:
         _rate_limit(request, "series-search", 120, 60.0)
+        media_type, category = _validate_catalog_filters(media_type, category)
         key, client = _metadata_client(source)
         try:
-            data = await client.browse(q, page=page, sort=sort)
+            data = await client.browse(
+                q,
+                page=page,
+                sort=sort,
+                media_type=media_type,
+                category=category,
+            )
         except (TMDBError, KinopoiskError) as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
-        return _normalize_catalog_results(key, data)
+        return _normalize_catalog_results(key, data, media_type=media_type, category=category)
+
+    @api.get("/images")
+    async def image_proxy(
+        request: Request,
+        path: str = Query(min_length=1, max_length=2048),
+        size: str = Query(default="w780", max_length=16),
+    ) -> Response:
+        _rate_limit(request, "images", 600, 60.0)
+        if not images.resolve(path, size=size):
+            raise HTTPException(status_code=400, detail="Недопустимая ссылка на изображение")
+        try:
+            data, content_type = await images.get(path, size=size)
+        except ImageCacheError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return Response(
+            content=data,
+            media_type=content_type,
+            headers={"Cache-Control": "public, max-age=604800"},
+        )
 
     @api.get("/series/{series_id}")
     async def series_detail(
         series_id: int,
         request: Request,
         source: str | None = Query(default=None),
+        media_type: str = Query(default="series"),
     ) -> dict[str, Any]:
         _rate_limit(request, "series-detail", 120, 60.0)
+        media_type, _ = _validate_catalog_filters(media_type, "all")
         key, client = _metadata_client(source)
         try:
-            details = await client.get_series(series_id)
+            details = await client.get_series(series_id, media_type=media_type)
         except (TMDBError, KinopoiskError) as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
         details["source"] = key
         details["source_id"] = series_id
+        details["media_type"] = details.get("media_type") or media_type
         tracked = next(
-            (s["id"] for s in db.list_subscriptions() if _sub_matches_series(s, key, series_id)),
+            (
+                s["id"]
+                for s in db.list_subscriptions()
+                if _sub_matches_series(s, key, series_id, details["media_type"])
+            ),
             None,
         )
         details["tracked_subscription_id"] = tracked
@@ -737,11 +819,13 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
         series_id: int,
         request: Request,
         source: str | None = Query(default=None),
+        media_type: str = Query(default="series"),
     ) -> dict[str, Any]:
         _rate_limit(request, "series-releases", 30, 60.0)
+        media_type, _ = _validate_catalog_filters(media_type, "all")
         key, client = _metadata_client(source)
         try:
-            details = await client.get_series(series_id)
+            details = await client.get_series(series_id, media_type=media_type)
         except (TMDBError, KinopoiskError) as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
         names = [name for name in (details.get("title"), details.get("original_title")) if name]
@@ -762,6 +846,8 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
             "title": details.get("title"),
         }
         series_block["kinopoisk_id" if key == "kinopoisk" else "tmdb_id"] = series_id
+        if details.get("media_type") == "movie" or media_type == "movie":
+            series_block["media_type"] = "movie"
         return {
             "series": series_block,
             **filtered.to_public(),
@@ -834,7 +920,7 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
         if series_id is not None:
             key, client = _metadata_client(requested_source, for_subscription=True)
             try:
-                details = await client.get_series(int(series_id))
+                details = await client.get_series(int(series_id), media_type=body.media_type)
             except (TMDBError, KinopoiskError) as exc:
                 raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
             payload.update(
@@ -844,12 +930,15 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
                     "metadata_source": key,
                     "tmdb_id": details.get("tmdb_id") if key == "tmdb" else None,
                     "kinopoisk_id": details.get("kinopoisk_id") if key == "kinopoisk" else None,
+                    "media_type": body.media_type,
                     "year": details.get("year"),
                     "poster_path": details.get("poster_path"),
                     "metadata": series_metadata(details),
                 }
             )
-            if body.seasons is None and release is None:
+            if body.media_type == "movie":
+                payload["seasons"] = []
+            elif body.seasons is None and release is None:
                 season_numbers = [int(s["season_number"]) for s in details.get("seasons") or []]
                 payload["seasons"] = [max(season_numbers)] if season_numbers else []
             if release is not None and release.quality in QUALITY_VALUES and body.quality == "1080p" and release.quality != "1080p":
@@ -857,8 +946,11 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
                 payload["quality"] = release.quality if release.quality != "unknown" else "any"
         else:
             payload["metadata_source"] = requested_source
+            payload["media_type"] = body.media_type
             payload["tmdb_id"] = None
             payload["kinopoisk_id"] = None
+            if body.media_type == "movie":
+                payload["seasons"] = []
             if release is not None:
                 # Manual pick: prefer the quality of the selected release unless the
                 # client explicitly set something else.
@@ -1028,7 +1120,17 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
             "downloads_total": len(downloads),
             "downloads_downloading": downloading,
             "downloads_completed": completed,
-            "episodes_downloaded": sum(covered_episode_count(s.get("covered") or {}) for s in subs),
+            "episodes_downloaded": sum(
+                covered_episode_count(s.get("covered") or {})
+                for s in subs
+                if (s.get("media_type") or "series") == "series"
+            ),
+            "movies_downloaded": sum(
+                1
+                for s in subs
+                if (s.get("media_type") or "series") == "movie"
+                and bool((s.get("metadata") or {}).get("movie_downloaded"))
+            ),
             "upcoming": upcoming[:6],
             "qbit": qbit,
         }

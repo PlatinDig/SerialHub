@@ -4,7 +4,7 @@ import logging
 import re
 from datetime import date
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 
 import httpx
 
@@ -44,6 +44,8 @@ def resolve_image_url(raw: Any, *, size: str = "w780") -> str | None:
     value = str(raw or "").strip()
     if not value or len(value) > 2048:
         return None
+    if not re.fullmatch(r"[A-Za-z0-9_]+", str(size or "")):
+        return None
     if value.startswith("/") and not value.startswith("//"):
         if any(ord(ch) <= 32 or ord(ch) == 127 for ch in value) or ".." in value:
             return None
@@ -74,7 +76,7 @@ def build_item_fields(
     """
     meta = dict(sub.get("metadata") or {})
     if details:
-        for key in ("overview", "genres", "vote_average", "first_air_date"):
+        for key in ("overview", "genres", "vote_average", "first_air_date", "release_date", "runtime"):
             value = details.get(key)
             if value not in (None, "", []):
                 meta[key] = value
@@ -115,7 +117,7 @@ def build_item_fields(
     if rating > 0:
         fields["CommunityRating"] = round(rating, 1)
 
-    air_date = str(meta.get("first_air_date") or "").strip()
+    air_date = str(meta.get("first_air_date") or meta.get("release_date") or "").strip()
     if air_date:
         try:
             date.fromisoformat(air_date[:10])
@@ -176,9 +178,14 @@ def match_series_items(items: list[dict[str, Any]], sub: dict[str, Any]) -> list
     except (TypeError, ValueError):
         sub_year = None
 
+    media_type = sub.get("media_type") or "series"
+    expected_types = {"Movie"} if media_type == "movie" else {"Series"}
     scored: list[tuple[int, str, dict[str, Any]]] = []
     for item in items:
         if not isinstance(item, dict):
+            continue
+        item_type = str(item.get("Type") or item.get("type") or "").strip()
+        if item_type and item_type not in expected_types:
             continue
         item_id = str(item.get("Id") or item.get("id") or "").strip()
         if not item_id:
@@ -376,6 +383,17 @@ class JellyfinClient:
             error_message="Jellyfin вернул некорректный список сериалов.",
         )
 
+    async def list_movies(self) -> list[dict[str, Any]]:
+        return await self._list_items(
+            {
+                "Recursive": "true",
+                "IncludeItemTypes": "Movie",
+                "Fields": "Path,ProviderIds,ProductionYear,Overview,OriginalTitle,Genres,PremiereDate",
+                "Limit": "1000",
+            },
+            error_message="Jellyfin вернул некорректный список фильмов.",
+        )
+
     async def list_seasons(self, series_id: str) -> list[dict[str, Any]]:
         return await self._list_items(
             {
@@ -509,21 +527,50 @@ class JellyfinClient:
         """Download a poster/backdrop from an external image host.
 
         A separate HTTP client without Jellyfin credentials is used so the API
-        key is never sent to third-party servers.
+        key is never sent to third-party servers. Redirects are followed
+        manually and every target is checked against the image host allowlist.
         """
-        safe = is_http_url(url)
-        if not safe:
-            raise JellyfinError("Некорректная ссылка на изображение.")
-        kwargs: dict[str, Any] = {
-            "timeout": httpx.Timeout(min(20.0, float(self.timeout)), connect=min(5.0, float(self.timeout))),
-            "follow_redirects": True,
-            "headers": {"User-Agent": USER_AGENT, "Accept": "image/avif,image/webp,image/*,*/*;q=0.8"},
-        }
-        if self._transport is not None:
-            kwargs["transport"] = self._transport
-        try:
-            async with httpx.AsyncClient(**kwargs) as http:
-                async with http.stream("GET", safe) as response:
+        return await fetch_remote_image(
+            url,
+            timeout=float(self.timeout),
+            max_bytes=max_bytes,
+            transport=self._transport,
+        )
+
+
+async def fetch_remote_image(
+    url: str,
+    *,
+    timeout: float = 20.0,
+    max_bytes: int = MAX_IMAGE_BYTES,
+    transport: httpx.AsyncBaseTransport | None = None,
+    user_agent: str = USER_AGENT,
+) -> tuple[bytes, str]:
+    """Fetch an image from an allowlisted host, validating every redirect hop."""
+    safe = resolve_image_url(url)
+    if not safe:
+        raise JellyfinError("Некорректная ссылка на изображение.")
+    kwargs: dict[str, Any] = {
+        "timeout": httpx.Timeout(min(20.0, float(timeout)), connect=min(5.0, float(timeout))),
+        "follow_redirects": False,
+        "headers": {"User-Agent": user_agent, "Accept": "image/avif,image/webp,image/*,*/*;q=0.8"},
+    }
+    if transport is not None:
+        kwargs["transport"] = transport
+    current = safe
+    try:
+        async with httpx.AsyncClient(**kwargs) as http:
+            for _ in range(4):
+                async with http.stream("GET", current) as response:
+                    if response.status_code in {301, 302, 303, 307, 308}:
+                        location = response.headers.get("location") or ""
+                        if not location:
+                            raise JellyfinError("Сервер изображений вернул редирект без адреса.")
+                        next_url = resolve_image_url(urljoin(str(response.url), location))
+                        if not next_url:
+                            raise JellyfinError("Редирект изображения ведёт на недопустимый адрес.")
+                        current = next_url
+                        continue
                     if response.status_code != 200:
                         raise JellyfinError(f"Сервер изображений ответил ошибкой {response.status_code}.")
                     content_type = (response.headers.get("content-type") or "").split(";")[0].strip().lower()
@@ -536,11 +583,14 @@ class JellyfinClient:
                         if total > max_bytes:
                             raise JellyfinError("Изображение слишком большое.")
                         chunks.append(chunk)
-        except httpx.TimeoutException as exc:
-            raise JellyfinError("Сервер изображений не ответил вовремя.") from exc
-        except httpx.HTTPError as exc:
-            raise JellyfinError(f"Не удалось загрузить изображение ({exc.__class__.__name__}).") from exc
-        data = b"".join(chunks)
-        if not data:
-            raise JellyfinError("Сервер изображений вернул пустой файл.")
-        return data, content_type
+                    data = b"".join(chunks)
+                    if not data:
+                        raise JellyfinError("Сервер изображений вернул пустой файл.")
+                    return data, content_type
+    except JellyfinError:
+        raise
+    except httpx.TimeoutException as exc:
+        raise JellyfinError("Сервер изображений не ответил вовремя.") from exc
+    except httpx.HTTPError as exc:
+        raise JellyfinError(f"Не удалось загрузить изображение ({exc.__class__.__name__}).") from exc
+    raise JellyfinError("Слишком много редиректов при загрузке изображения.")

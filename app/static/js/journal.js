@@ -1,8 +1,8 @@
 /* СериалХаб — экран «Журнал» */
 
-import { api, esc, eventMeta, icon, setLoading, toast } from "./core.js?v=1.4.5";
-import { on } from "./store.js?v=1.4.5";
-import { journalListHtml } from "./overview.js?v=1.4.5";
+import { api, esc, eventMeta, icon, setLoading, toast } from "./core.js?v=1.5.0";
+import { on } from "./store.js?v=1.5.0";
+import { journalListHtml } from "./overview.js?v=1.5.0";
 
 export function registerJournal(register) {
   register("journal", {
@@ -35,7 +35,7 @@ async function renderJournal(root) {
       <div>
         <div class="eyebrow">История</div>
         <h1>Журнал событий</h1>
-        <p>Что нашёл и скачал СериалХаб: новые подписки, добавленные в qBittorrent раздачи, ошибки источников и проверки. Хранятся последние 500 событий.</p>
+        <p>Что нашёл и скачал СериалХаб: новые подписки на сериалы и фильмы, добавленные в qBittorrent раздачи, ошибки источников и проверки. Хранятся последние 500 событий.</p>
       </div>
       <div class="page-head-actions">
         <button class="btn" type="button" data-journal-refresh>${icon("refresh")} Обновить</button>

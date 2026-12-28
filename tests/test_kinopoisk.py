@@ -582,3 +582,120 @@ async def test_get_series_404():
         await client.get_series(1)
     assert exc.value.status_code == 404
     assert len(requests) == 1
+
+
+async def test_browse_movies_and_categories():
+    movie_ru = movie_doc(11, "Мастер и Маргарита", is_series=False, type="movie", year=2024)
+    movie_foreign = movie_doc(
+        12, "Дюна", is_series=False, type="movie", countries=("США",), year=2021
+    )
+    movie_foreign["movieLength"] = 155
+    series_doc = movie_doc(13, "Сериал")
+
+    captured: list[tuple[str, dict[str, str]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append((request.url.path, dict(request.url.params)))
+        return httpx.Response(
+            200,
+            json={
+                "docs": [movie_ru, movie_foreign, series_doc],
+                "limit": 20,
+                "next": None,
+                "prev": None,
+                "hasNext": False,
+                "hasPrev": False,
+                "total": 3,
+            },
+        )
+
+    client, _ = make_client(handler)
+
+    foreign = await client.browse(None, media_type="movie", category="foreign")
+    path, params = captured[-1]
+    assert path == "/v1.5/movie"
+    assert params["type"] == "movie"
+    assert params["isSeries"] == "false"
+    assert "countries.name" not in params
+    assert foreign["media_type"] == "movie"
+    assert foreign["category"] == "foreign"
+    assert foreign["filtered_russian"] is True
+    assert [item["title"] for item in foreign["results"]] == ["Дюна"]
+    card = foreign["results"][0]
+    assert card["media_type"] == "movie"
+    assert card["is_russian"] is False
+    assert card["origin_country"] == []
+    assert card["runtime"] == 155
+
+    russian = await client.browse(None, media_type="movie", category="russian")
+    path, params = captured[-1]
+    assert path == "/v1.5/movie"
+    assert params["type"] == "movie"
+    assert params["countries.name"] == "+Россия"
+    assert russian["filtered_russian"] is False
+    assert [item["title"] for item in russian["results"]] == ["Мастер и Маргарита"]
+    assert russian["results"][0]["is_russian"] is True
+    assert russian["results"][0]["origin_country"] == ["RU"]
+
+    # Search filters by media type and category on the client side.
+    found = await client.browse("дюна", media_type="movie", category="foreign")
+    assert captured[-1][0] == "/v1.5/movie/search"
+    assert captured[-1][1]["query"] == "дюна"
+    assert found["media_type"] == "movie"
+    assert found["category"] == "foreign"
+    assert [item["title"] for item in found["results"]] == ["Дюна"]
+    assert found["results"][0]["media_type"] == "movie"
+
+
+async def test_get_series_movie_builds_card_without_seasons():
+    doc = movie_doc(
+        900,
+        "Дюна",
+        is_series=False,
+        type="movie",
+        countries=("США",),
+        status="released",
+        year=2021,
+    )
+    doc["movieLength"] = 155
+    doc["genre"] = None
+    doc["premiere"] = {"russia": "2021-09-16T00:00:00.000Z", "world": None}
+
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested.append(request.url.path)
+        assert request.url.path == "/v1.5/movie/900"
+        return httpx.Response(200, json=doc)
+
+    client, _ = make_client(handler)
+    data = await client.get_series(900, media_type="movie")
+    assert requested == ["/v1.5/movie/900"]
+    assert data["media_type"] == "movie"
+    assert data["title"] == "Дюна"
+    assert data["source"] == "kinopoisk"
+    assert data["kinopoisk_id"] == 900
+    assert data["runtime"] == 155
+    assert data["release_date"] == "2021-09-16"
+    assert data["first_air_date"] == "2021-09-16"
+    assert data["seasons"] == []
+    assert data["number_of_seasons"] == 0
+    assert data["number_of_episodes"] == 0
+    assert data["next_episode_to_air"] is None
+    assert data["last_episode_to_air"] is None
+    assert data["homepage"] == "https://www.kinopoisk.ru/film/900/"
+    assert data["is_russian"] is False
+    assert data["metadata"]["season_episode_counts"] == {}
+    assert data["metadata"]["runtime"] == 155
+
+
+async def test_get_series_movie_404_message():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"message": "not found"})
+
+    client, requests = make_client(handler)
+    with pytest.raises(KinopoiskError) as exc:
+        await client.get_series(901, media_type="movie")
+    assert exc.value.status_code == 404
+    assert exc.value.message == "Фильм не найден в Кинопоиске."
+    assert len(requests) == 1

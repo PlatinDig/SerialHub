@@ -290,10 +290,12 @@ def build_series(
         )
     data: dict[str, Any] = {
         "tmdb_id": tmdb_id,
+        "media_type": "series",
         "title": title,
         "original_title": title,
         "year": today.year,
         "first_air_date": (today - timedelta(days=69)).isoformat(),
+        "release_date": None,
         "overview": "Описание сериала для тестов.",
         "poster_path": "/poster.jpg",
         "backdrop_path": "/backdrop.jpg",
@@ -302,6 +304,7 @@ def build_series(
         "popularity": 99.5,
         "original_language": "ru",
         "origin_country": ["RU"],
+        "is_russian": True,
         "status": "Returning Series",
         "status_label": "Выходит",
         "in_production": True,
@@ -316,19 +319,90 @@ def build_series(
     return data
 
 
+def build_movie(
+    tmdb_id: int,
+    title: str,
+    *,
+    original_language: str = "ru",
+    origin_country: tuple[str, ...] = ("RU",),
+    year: int = 2024,
+    runtime: int = 112,
+) -> dict[str, Any]:
+    """Build a TMDB-like movie object."""
+    release_date = f"{year}-05-01"
+    return {
+        "tmdb_id": tmdb_id,
+        "source_id": tmdb_id,
+        "media_type": "movie",
+        "title": title,
+        "original_title": title,
+        "year": year,
+        "first_air_date": release_date,
+        "release_date": release_date,
+        "overview": f"Описание фильма «{title}».",
+        "poster_path": "/movie-poster.jpg",
+        "backdrop_path": "/movie-backdrop.jpg",
+        "vote_average": 7.4,
+        "vote_count": 128,
+        "popularity": 55.0,
+        "original_language": original_language,
+        "origin_country": list(origin_country),
+        "is_russian": original_language == "ru" or "RU" in origin_country,
+        "status": "Released",
+        "status_label": "Вышел",
+        "in_production": False,
+        "number_of_seasons": 0,
+        "number_of_episodes": 0,
+        "genres": ["Драма"],
+        "networks": ["Студия"],
+        "episode_run_time": [],
+        "runtime": runtime,
+        "seasons": [],
+        "next_episode_to_air": None,
+        "last_episode_to_air": None,
+        "homepage": "",
+        "metadata": {
+            "season_episode_counts": {},
+            "season_episode_airdates": {},
+            "runtime": runtime,
+            "release_date": release_date,
+        },
+    }
+
+
+def _is_russian_card(data: dict[str, Any]) -> bool:
+    return data.get("original_language") == "ru" or "RU" in (data.get("origin_country") or [])
+
+
 class FakeTMDB:
     def __init__(self) -> None:
         self.series: dict[int, dict[str, Any]] = {}
+        self.movies: dict[int, dict[str, Any]] = {}
         self.test_calls = 0
 
     # sync helpers used by patched async methods ---------------------------
-    def get_series_sync(self, tmdb_id: int) -> dict[str, Any]:
-        data = self.series.get(int(tmdb_id))
+    def get_series_sync(self, tmdb_id: int, *, media_type: str = "series") -> dict[str, Any]:
+        collection = self.movies if media_type == "movie" else self.series
+        data = collection.get(int(tmdb_id))
         if data is None:
-            raise TMDBError("Сериал не найден в TMDB.", 404)
+            message = "Фильм не найден в TMDB." if media_type == "movie" else "Сериал не найден в TMDB."
+            raise TMDBError(message, 404)
         return copy.deepcopy(data)
 
-    def refresh_sync(self, tmdb_id: int) -> dict[str, Any]:
+    def refresh_sync(self, tmdb_id: int, *, media_type: str = "series") -> dict[str, Any]:
+        if media_type == "movie":
+            data = self.movies.get(int(tmdb_id))
+            if data is None:
+                raise TMDBError("Фильм не найден в TMDB.", 404)
+            return {
+                "next_episode_to_air": None,
+                "last_episode_to_air": None,
+                "status": data.get("status"),
+                "status_label": data.get("status_label"),
+                "overview": data.get("overview"),
+                "vote_average": data.get("vote_average"),
+                "backdrop_path": data.get("backdrop_path"),
+            }
         data = self.series.get(int(tmdb_id))
         if data is None:
             raise TMDBError("Сериал не найден в TMDB.", 404)
@@ -339,19 +413,34 @@ class FakeTMDB:
             "status_label": data.get("status_label"),
         }
 
-    def browse_sync(self, query: str | None = None, page: int = 1, sort: str = "popular") -> dict[str, Any]:
+    def browse_sync(
+        self,
+        query: str | None = None,
+        page: int = 1,
+        sort: str = "popular",
+        media_type: str = "series",
+        category: str = "russian",
+    ) -> dict[str, Any]:
         needle = (query or "").strip().lower()
+        collection = self.movies if media_type == "movie" else self.series
         results = []
-        for data in self.series.values():
+        for data in collection.values():
             if needle and needle not in data["title"].lower():
+                continue
+            russian = _is_russian_card(data)
+            if category == "russian" and not russian:
+                continue
+            if category == "foreign" and russian:
                 continue
             results.append(
                 {
                     "tmdb_id": data["tmdb_id"],
+                    "media_type": media_type,
                     "title": data["title"],
                     "original_title": data["original_title"],
                     "year": data["year"],
                     "first_air_date": data["first_air_date"],
+                    "release_date": data.get("release_date") or data["first_air_date"],
                     "overview": data["overview"],
                     "poster_path": data["poster_path"],
                     "backdrop_path": data["backdrop_path"],
@@ -360,10 +449,11 @@ class FakeTMDB:
                     "popularity": data["popularity"],
                     "original_language": data["original_language"],
                     "origin_country": data["origin_country"],
+                    "is_russian": russian,
                 }
             )
         if sort == "new":
-            results.sort(key=lambda item: item["first_air_date"] or "", reverse=True)
+            results.sort(key=lambda item: item["release_date"] or "", reverse=True)
         elif sort == "rating":
             results.sort(key=lambda item: item["vote_average"], reverse=True)
         else:
@@ -373,13 +463,19 @@ class FakeTMDB:
             "page": page,
             "total_pages": 1,
             "total_results": len(results),
-            "filtered_russian": bool(needle),
+            "filtered_russian": (category == "russian") if needle else (category != "russian"),
             "sort": sort,
+            "media_type": media_type,
+            "category": category,
         }
 
     def test_sync(self) -> dict[str, Any]:
         self.test_calls += 1
-        return {"ok": True, "message": "TMDB доступен, ключ рабочий", "sample": len(self.series)}
+        return {
+            "ok": True,
+            "message": "TMDB доступен, ключ рабочий",
+            "sample": len(self.series) + len(self.movies),
+        }
 
     def air_episode(self, tmdb_id: int, season_number: int, episode_number: int, air_date: str | None = None) -> None:
         """Mark an episode as aired today and refresh derived metadata."""
@@ -430,18 +526,67 @@ def build_kp_series(
     return data
 
 
+def build_kp_movie(
+    kp_id: int,
+    title: str,
+    *,
+    original_language: str = "ru",
+    origin_country: tuple[str, ...] = ("RU",),
+    year: int = 2024,
+    runtime: int = 112,
+) -> dict[str, Any]:
+    """Build a Kinopoisk movie object shaped like KinopoiskClient.get_series output."""
+    data = build_movie(
+        kp_id,
+        title,
+        original_language=original_language,
+        origin_country=origin_country,
+        year=year,
+        runtime=runtime,
+    )
+    data.pop("tmdb_id", None)
+    data.update(
+        {
+            "source": "kinopoisk",
+            "source_id": kp_id,
+            "kinopoisk_id": kp_id,
+            "tmdb_id": None,
+            "poster_path": "https://avatars.mds.yandex.net/kp-movie-poster.jpg",
+            "backdrop_path": "https://avatars.mds.yandex.net/kp-movie-backdrop.jpg",
+            "homepage": f"https://www.kinopoisk.ru/film/{kp_id}/",
+        }
+    )
+    return data
+
+
 class FakeKinopoisk:
     def __init__(self) -> None:
         self.series: dict[int, dict[str, Any]] = {}
+        self.movies: dict[int, dict[str, Any]] = {}
         self.test_calls = 0
 
-    def get_series_sync(self, kp_id: int) -> dict[str, Any]:
-        data = self.series.get(int(kp_id))
+    def get_series_sync(self, kp_id: int, *, media_type: str = "series") -> dict[str, Any]:
+        collection = self.movies if media_type == "movie" else self.series
+        data = collection.get(int(kp_id))
         if data is None:
-            raise KinopoiskError("Сериал не найден в Кинопоиске.", 404)
+            message = "Фильм не найден в Кинопоиске." if media_type == "movie" else "Сериал не найден в Кинопоиске."
+            raise KinopoiskError(message, 404)
         return copy.deepcopy(data)
 
-    def refresh_sync(self, kp_id: int) -> dict[str, Any]:
+    def refresh_sync(self, kp_id: int, *, media_type: str = "series") -> dict[str, Any]:
+        if media_type == "movie":
+            data = self.movies.get(int(kp_id))
+            if data is None:
+                raise KinopoiskError("Фильм не найден в Кинопоиске.", 404)
+            return {
+                "next_episode_to_air": None,
+                "last_episode_to_air": None,
+                "status": data.get("status"),
+                "status_label": data.get("status_label"),
+                "overview": data.get("overview"),
+                "vote_average": data.get("vote_average"),
+                "backdrop_path": data.get("backdrop_path"),
+            }
         data = self.series.get(int(kp_id))
         if data is None:
             raise KinopoiskError("Сериал не найден в Кинопоиске.", 404)
@@ -453,16 +598,18 @@ class FakeKinopoisk:
         }
 
     @staticmethod
-    def _card(data: dict[str, Any]) -> dict[str, Any]:
-        return {
+    def _card(data: dict[str, Any], media_type: str = "series") -> dict[str, Any]:
+        card = {
             "source": "kinopoisk",
             "source_id": data["kinopoisk_id"],
             "kinopoisk_id": data["kinopoisk_id"],
             "tmdb_id": None,
+            "media_type": media_type,
             "title": data["title"],
             "original_title": data["original_title"],
             "year": data["year"],
             "first_air_date": data["first_air_date"],
+            "release_date": data.get("release_date") or data["first_air_date"],
             "overview": data["overview"],
             "poster_path": data["poster_path"],
             "backdrop_path": data["backdrop_path"],
@@ -471,15 +618,32 @@ class FakeKinopoisk:
             "popularity": data["popularity"],
             "original_language": data["original_language"],
             "origin_country": data["origin_country"],
+            "is_russian": data.get("is_russian", _is_russian_card(data)),
         }
+        if media_type == "movie" and data.get("runtime"):
+            card["runtime"] = data["runtime"]
+        return card
 
-    def browse_sync(self, query: str | None = None, page: int = 1, sort: str = "popular") -> dict[str, Any]:
+    def browse_sync(
+        self,
+        query: str | None = None,
+        page: int = 1,
+        sort: str = "popular",
+        media_type: str = "series",
+        category: str = "russian",
+    ) -> dict[str, Any]:
         needle = (query or "").strip().lower()
+        collection = self.movies if media_type == "movie" else self.series
         results = []
-        for data in self.series.values():
+        for data in collection.values():
             if needle and needle not in data["title"].lower():
                 continue
-            results.append(self._card(data))
+            russian = data.get("is_russian", _is_russian_card(data))
+            if category == "russian" and not russian:
+                continue
+            if category == "foreign" and russian:
+                continue
+            results.append(self._card(data, media_type))
         if sort == "new":
             results.sort(key=lambda item: item["first_air_date"] or "", reverse=True)
         elif sort == "rating":
@@ -492,13 +656,19 @@ class FakeKinopoisk:
             "page": page,
             "total_pages": 1,
             "total_results": len(results),
-            "filtered_russian": bool(needle),
+            "filtered_russian": (category == "russian") if needle else (category != "russian"),
             "sort": sort,
+            "media_type": media_type,
+            "category": category,
         }
 
     def test_sync(self) -> dict[str, Any]:
         self.test_calls += 1
-        return {"ok": True, "message": "Кинопоиск доступен, ключ рабочий", "sample": len(self.series)}
+        return {
+            "ok": True,
+            "message": "Кинопоиск доступен, ключ рабочий",
+            "sample": len(self.series) + len(self.movies),
+        }
 
     def air_episode(self, kp_id: int, season_number: int, episode_number: int, air_date: str | None = None) -> None:
         data = self.series[int(kp_id)]
@@ -549,6 +719,18 @@ class FakeJellyfin:
             "Name": name,
             "Path": path,
             "Type": "Series",
+            "ProviderIds": {},
+            **extra,
+        }
+        self.items.append(item)
+        return item
+
+    def add_movie(self, item_id: str, name: str, path: str, **extra: Any) -> dict[str, Any]:
+        item = {
+            "Id": item_id,
+            "Name": name,
+            "Path": path,
+            "Type": "Movie",
             "ProviderIds": {},
             **extra,
         }
@@ -607,6 +789,7 @@ def env(tmp_path: Path) -> EnvConfig:
     return EnvConfig(
         database_path=str(tmp_path / "serialhub-test.db"),
         scheduler_enabled=False,
+        images_cache_path=str(tmp_path / "images"),
         defaults=defaults,
     )
 
@@ -658,26 +841,42 @@ def app(
         fake_qbit.overrides = dict(overrides or {})
         return fake_qbit
 
-    async def fake_get_series(self, tmdb_id: int, *, use_cache: bool = True):
-        return fake_tmdb.get_series_sync(tmdb_id)
+    async def fake_get_series(self, tmdb_id: int, *, use_cache: bool = True, media_type: str = "series"):
+        return fake_tmdb.get_series_sync(tmdb_id, media_type=media_type)
 
-    async def fake_refresh_air_info(self, tmdb_id: int):
-        return fake_tmdb.refresh_sync(tmdb_id)
+    async def fake_refresh_air_info(self, tmdb_id: int, *, media_type: str = "series"):
+        return fake_tmdb.refresh_sync(tmdb_id, media_type=media_type)
 
-    async def fake_browse(self, query=None, page: int = 1, sort: str = "popular"):
-        return fake_tmdb.browse_sync(query, page, sort)
+    async def fake_browse(
+        self,
+        query=None,
+        page: int = 1,
+        sort: str = "popular",
+        media_type: str = "series",
+        category: str = "russian",
+    ):
+        return fake_tmdb.browse_sync(query, page, sort, media_type=media_type, category=category)
 
     async def fake_tmdb_test(self):
         return fake_tmdb.test_sync()
 
-    async def fake_kp_get_series(self, kp_id: int, *, use_cache: bool = True):
-        return fake_kinopoisk.get_series_sync(kp_id)
+    async def fake_kp_get_series(self, kp_id: int, *, use_cache: bool = True, media_type: str = "series"):
+        return fake_kinopoisk.get_series_sync(kp_id, media_type=media_type)
 
-    async def fake_kp_refresh_air_info(self, kp_id: int):
-        return fake_kinopoisk.refresh_sync(kp_id)
+    async def fake_kp_refresh_air_info(self, kp_id: int, *, media_type: str = "series"):
+        return fake_kinopoisk.refresh_sync(kp_id, media_type=media_type)
 
-    async def fake_kp_browse(self, query=None, page: int = 1, sort: str = "popular"):
-        return fake_kinopoisk.browse_sync(query, page, sort)
+    async def fake_kp_browse(
+        self,
+        query=None,
+        page: int = 1,
+        sort: str = "popular",
+        media_type: str = "series",
+        category: str = "russian",
+    ):
+        return fake_kinopoisk.browse_sync(
+            query, page, sort, media_type=media_type, category=category
+        )
 
     async def fake_kp_test(self):
         return fake_kinopoisk.test_sync()
@@ -702,6 +901,13 @@ def app(
         fake_jellyfin.list_calls += 1
         return copy.deepcopy(
             [item for item in fake_jellyfin.items if item.get("Type") == "Series"]
+        )
+
+    async def fake_jf_list_movies(self):
+        fake_jellyfin._check_down()
+        fake_jellyfin.list_calls += 1
+        return copy.deepcopy(
+            [item for item in fake_jellyfin.items if item.get("Type") == "Movie"]
         )
 
     async def fake_jf_seasons(self, series_id: str):
@@ -765,6 +971,7 @@ def app(
     monkeypatch.setattr(JellyfinClient, "test_connection", fake_jf_test)
     monkeypatch.setattr(JellyfinClient, "refresh_library", fake_jf_refresh)
     monkeypatch.setattr(JellyfinClient, "list_series", fake_jf_list)
+    monkeypatch.setattr(JellyfinClient, "list_movies", fake_jf_list_movies)
     monkeypatch.setattr(JellyfinClient, "list_seasons", fake_jf_seasons)
     monkeypatch.setattr(JellyfinClient, "list_episodes", fake_jf_episodes)
     monkeypatch.setattr(JellyfinClient, "update_item_metadata", fake_jf_update)

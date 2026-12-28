@@ -85,6 +85,7 @@ class Database:
                     tmdb_id INTEGER,
                     kinopoisk_id INTEGER,
                     metadata_source TEXT NOT NULL DEFAULT 'tmdb',
+                    media_type TEXT NOT NULL DEFAULT 'series',
                     year INTEGER,
                     poster_path TEXT,
                     search_query TEXT NOT NULL,
@@ -151,6 +152,10 @@ class Database:
                 conn.execute(
                     "ALTER TABLE subscriptions ADD COLUMN metadata_source TEXT NOT NULL DEFAULT 'tmdb'"
                 )
+            if "media_type" not in columns:
+                conn.execute(
+                    "ALTER TABLE subscriptions ADD COLUMN media_type TEXT NOT NULL DEFAULT 'series'"
+                )
             conn.execute(
                 "UPDATE subscriptions SET metadata_source = 'kinopoisk' "
                 "WHERE kinopoisk_id IS NOT NULL AND metadata_source = 'tmdb'"
@@ -193,6 +198,7 @@ class Database:
         item["covered"] = _json_load(item.pop("covered_json", "{}"), {})
         item["metadata"] = _json_load(item.pop("metadata_json", "{}"), {})
         item["monitored"] = bool(item.get("monitored"))
+        item["media_type"] = item.get("media_type") or "series"
         return item
 
     @staticmethod
@@ -213,6 +219,7 @@ class Database:
             "tmdb_id": data.get("tmdb_id"),
             "kinopoisk_id": data.get("kinopoisk_id"),
             "metadata_source": data.get("metadata_source") or "tmdb",
+            "media_type": data.get("media_type") or "series",
             "year": data.get("year"),
             "poster_path": data.get("poster_path"),
             "search_query": data.get("search_query") or data["title"],
@@ -255,6 +262,7 @@ class Database:
             "tmdb_id",
             "kinopoisk_id",
             "metadata_source",
+            "media_type",
             "year",
             "poster_path",
             "search_query",

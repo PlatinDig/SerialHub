@@ -403,7 +403,7 @@ def test_monitor_metadata_merge_preserves_dates_and_episode_details(
     assert seasons[0]["episodes"][-1]["air_date"] == future
 
     # A partial provider response must not erase known dates or episode metadata.
-    def partial_refresh(kp_id: int):
+    def partial_refresh(kp_id: int, **_kwargs):
         return {
             "next_episode_to_air": {
                 "season_number": 1,

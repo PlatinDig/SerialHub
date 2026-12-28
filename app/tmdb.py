@@ -23,6 +23,9 @@ STATUS_LABELS = {
     "In Production": "В производстве",
     "Planned": "Запланирован",
     "Pilot": "Пилот",
+    "Released": "Вышел",
+    "Post Production": "Постпродакшн",
+    "Rumored": "Слухи",
 }
 
 SORT_MAP = {
@@ -30,6 +33,15 @@ SORT_MAP = {
     "new": {"sort_by": "first_air_date.desc"},
     "rating": {"sort_by": "vote_average.desc", "vote_count.gte": "30"},
 }
+
+SORT_MAP_MOVIE = {
+    "popular": {"sort_by": "popularity.desc"},
+    "new": {"sort_by": "primary_release_date.desc"},
+    "rating": {"sort_by": "vote_average.desc", "vote_count.gte": "30"},
+}
+
+MEDIA_TYPES = ("series", "movie")
+CATEGORIES = ("russian", "foreign", "all")
 
 
 class TMDBError(Exception):
@@ -45,13 +57,42 @@ def _year(value: str | None) -> int | None:
     return None
 
 
-def _card(item: dict[str, Any]) -> dict[str, Any]:
-    return {
+def _country_codes(item: dict[str, Any]) -> list[str]:
+    codes: list[str] = []
+    for code in item.get("origin_country") or []:
+        if code and str(code) not in codes:
+            codes.append(str(code))
+    for country in item.get("production_countries") or []:
+        if isinstance(country, dict):
+            code = country.get("iso_3166_1")
+            if code and str(code) not in codes:
+                codes.append(str(code))
+    return codes
+
+
+def _is_russian(item: dict[str, Any]) -> bool:
+    return item.get("original_language") == "ru" or "RU" in _country_codes(item)
+
+
+def _card(item: dict[str, Any], media_type: str = "series") -> dict[str, Any]:
+    if media_type == "movie":
+        title = item.get("title") or item.get("original_title") or "Без названия"
+        original_title = item.get("original_title")
+        date_value = item.get("release_date")
+    else:
+        title = item.get("name") or item.get("original_name") or "Без названия"
+        original_title = item.get("original_name")
+        date_value = item.get("first_air_date")
+    countries = _country_codes(item)
+    russian = _is_russian(item)
+    card: dict[str, Any] = {
+        "media_type": media_type,
         "tmdb_id": item.get("id"),
-        "title": item.get("name") or item.get("original_name") or "Без названия",
-        "original_title": item.get("original_name"),
-        "year": _year(item.get("first_air_date")),
-        "first_air_date": item.get("first_air_date"),
+        "title": title,
+        "original_title": original_title,
+        "year": _year(date_value),
+        "first_air_date": date_value,
+        "release_date": date_value,
         "overview": item.get("overview") or "",
         "poster_path": item.get("poster_path"),
         "backdrop_path": item.get("backdrop_path"),
@@ -59,12 +100,23 @@ def _card(item: dict[str, Any]) -> dict[str, Any]:
         "vote_count": int(item.get("vote_count") or 0),
         "popularity": round(float(item.get("popularity") or 0), 1),
         "original_language": item.get("original_language"),
-        "origin_country": item.get("origin_country") or [],
+        "origin_country": countries,
+        "is_russian": russian,
     }
+    if item.get("runtime") is not None:
+        try:
+            card["runtime"] = int(item.get("runtime") or 0)
+        except (TypeError, ValueError):
+            pass
+    return card
 
 
-def _is_russian(item: dict[str, Any]) -> bool:
-    return item.get("original_language") == "ru" or "RU" in (item.get("origin_country") or [])
+def _matches_category(item: dict[str, Any], category: str) -> bool:
+    if category == "russian":
+        return _is_russian(item)
+    if category == "foreign":
+        return not _is_russian(item)
+    return True
 
 
 class TMDBClient:
@@ -72,7 +124,7 @@ class TMDBClient:
         self.settings = settings
         self.timeout = timeout
         self.key_override = key_override
-        self._series_cache: dict[int, tuple[float, dict[str, Any]]] = {}
+        self._series_cache: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
 
     def _api_key(self) -> str:
         if self.key_override is not None:
@@ -98,6 +150,7 @@ class TMDBClient:
         params: dict[str, Any] | None = None,
         *,
         client: httpx.AsyncClient | None = None,
+        not_found_message: str = "Сериал не найден в TMDB.",
     ) -> dict[str, Any]:
         base_params = {"language": "ru-RU"}
         base_params.update(params or {})
@@ -117,7 +170,7 @@ class TMDBClient:
         if response.status_code == 401:
             raise TMDBError("TMDB отклонил API-ключ. Проверьте ключ v3 или Read Access Token v4.", 401)
         if response.status_code == 404:
-            raise TMDBError("Сериал не найден в TMDB.", 404)
+            raise TMDBError(not_found_message, 404)
         if response.status_code == 429:
             raise TMDBError("TMDB временно ограничил частоту запросов. Повторите через минуту.", 429)
         if response.status_code >= 400:
@@ -131,30 +184,56 @@ class TMDBClient:
         data = await self._get("/discover/tv", {"with_origin_country": "RU", "page": 1})
         return {"ok": True, "message": "TMDB доступен, ключ рабочий", "sample": len(data.get("results") or [])}
 
-    async def browse(self, query: str | None, page: int = 1, sort: str = "popular") -> dict[str, Any]:
+    async def browse(
+        self,
+        query: str | None,
+        page: int = 1,
+        sort: str = "popular",
+        media_type: str = "series",
+        category: str = "russian",
+    ) -> dict[str, Any]:
         page = max(1, min(int(page), 500))
-        sort = sort if sort in SORT_MAP else "popular"
+        media_type = media_type if media_type in MEDIA_TYPES else "series"
+        category = category if category in CATEGORIES else "russian"
+        sort_map = SORT_MAP_MOVIE if media_type == "movie" else SORT_MAP
+        sort = sort if sort in sort_map else "popular"
+        kind = "movie" if media_type == "movie" else "tv"
+        date_field = "release_date" if media_type == "movie" else "first_air_date"
         params: dict[str, Any] = {"page": page, "include_adult": "false"}
-        params.update(SORT_MAP[sort])
+        params.update(sort_map[sort])
         if query and query.strip():
+            params.pop("sort_by", None)
+            params.pop("vote_count.gte", None)
             params["query"] = query.strip()
-            data = await self._get("/search/tv", params)
-            raw = [item for item in (data.get("results") or []) if _is_russian(item)]
+            data = await self._get(f"/search/{kind}", params)
+            raw = [
+                item
+                for item in (data.get("results") or [])
+                if isinstance(item, dict) and _matches_category(item, category)
+            ]
             if sort == "new":
-                raw.sort(key=lambda x: x.get("first_air_date") or "", reverse=True)
+                raw.sort(key=lambda x: x.get(date_field) or "", reverse=True)
             elif sort == "rating":
                 raw.sort(key=lambda x: (float(x.get("vote_average") or 0), int(x.get("vote_count") or 0)), reverse=True)
+            elif sort == "popular":
+                raw.sort(key=lambda x: float(x.get("popularity") or 0), reverse=True)
             total_pages = min(int(data.get("total_pages") or 1), 20)
-            results = [_card(item) for item in raw]
+            results = [_card(item, media_type) for item in raw]
             total_results = len(results)
-            filtered = True
+            filtered = category == "russian"
         else:
-            params["with_origin_country"] = "RU"
-            data = await self._get("/discover/tv", params)
-            results = [_card(item) for item in (data.get("results") or []) if _is_russian(item)]
+            if category == "russian":
+                params["with_origin_country"] = "RU"
+            data = await self._get(f"/discover/{kind}", params)
+            raw = [
+                item
+                for item in (data.get("results") or [])
+                if isinstance(item, dict) and _matches_category(item, category)
+            ]
+            results = [_card(item, media_type) for item in raw]
             total_pages = min(int(data.get("total_pages") or 1), 20)
             total_results = int(data.get("total_results") or len(results))
-            filtered = False
+            filtered = category != "russian"
         return {
             "results": results,
             "page": page,
@@ -162,6 +241,8 @@ class TMDBClient:
             "total_results": total_results,
             "filtered_russian": filtered,
             "sort": sort,
+            "media_type": media_type,
+            "category": category,
         }
 
     @staticmethod
@@ -176,14 +257,69 @@ class TMDBClient:
             "overview": ep.get("overview") or "",
         }
 
-    async def get_series(self, tmdb_id: int, *, use_cache: bool = True) -> dict[str, Any]:
+    async def get_series(
+        self,
+        tmdb_id: int,
+        *,
+        use_cache: bool = True,
+        media_type: str = "series",
+    ) -> dict[str, Any]:
         import time as _time
 
-        cache_key = int(tmdb_id)
+        media_type = media_type if media_type in MEDIA_TYPES else "series"
+        cache_key = (media_type, int(tmdb_id))
         if use_cache and cache_key in self._series_cache:
             cached_at, cached = self._series_cache[cache_key]
             if _time.monotonic() - cached_at < 600:
                 return cached
+        if media_type == "movie":
+            data = await self._get(
+                f"/movie/{int(tmdb_id)}",
+                {"append_to_response": "external_ids"},
+                not_found_message="Фильм не найден в TMDB.",
+            )
+            genres = localize_genres(
+                g.get("name") for g in (data.get("genres") or []) if isinstance(g, dict) and g.get("name")
+            )
+            companies = [
+                c.get("name")
+                for c in (data.get("production_companies") or [])
+                if isinstance(c, dict) and c.get("name")
+            ]
+            status = data.get("status") or ""
+            runtime = None
+            try:
+                runtime = int(data.get("runtime") or 0) or None
+            except (TypeError, ValueError):
+                runtime = None
+            base = _card(data, "movie")
+            base.update(
+                {
+                    "overview": data.get("overview") or "",
+                    "backdrop_path": data.get("backdrop_path"),
+                    "status": status,
+                    "status_label": STATUS_LABELS.get(status, status or "—"),
+                    "in_production": False,
+                    "number_of_seasons": 0,
+                    "number_of_episodes": 0,
+                    "genres": genres,
+                    "networks": companies,
+                    "episode_run_time": [],
+                    "runtime": runtime,
+                    "seasons": [],
+                    "next_episode_to_air": None,
+                    "last_episode_to_air": None,
+                    "homepage": data.get("homepage") or "",
+                    "metadata": {
+                        "season_episode_counts": {},
+                        "season_episode_airdates": {},
+                        "runtime": runtime,
+                    },
+                }
+            )
+            self._series_cache[cache_key] = (_time.monotonic(), base)
+            return base
+
         async with httpx.AsyncClient(timeout=self.timeout) as http:
             data = await self._get(
                 f"/tv/{int(tmdb_id)}",
@@ -277,7 +413,7 @@ class TMDBClient:
         )
         networks = [n.get("name") for n in (data.get("networks") or []) if n.get("name")]
         status = data.get("status") or ""
-        base = _card(data)
+        base = _card(data, "series")
         base.update(
             {
                 "overview": data.get("overview") or "",
@@ -303,8 +439,19 @@ class TMDBClient:
         self._series_cache[cache_key] = (_time.monotonic(), base)
         return base
 
-    async def refresh_air_info(self, tmdb_id: int) -> dict[str, Any] | None:
-        """Lightweight refresh used by the monitor: only /tv/{id}."""
+    async def refresh_air_info(self, tmdb_id: int, *, media_type: str = "series") -> dict[str, Any] | None:
+        """Lightweight refresh used by the monitor: only /tv/{id} or /movie/{id}."""
+        if media_type == "movie":
+            data = await self._get(f"/movie/{int(tmdb_id)}", not_found_message="Фильм не найден в TMDB.")
+            return {
+                "next_episode_to_air": None,
+                "last_episode_to_air": None,
+                "status": data.get("status") or "",
+                "status_label": STATUS_LABELS.get(data.get("status") or "", data.get("status") or "—"),
+                "overview": data.get("overview") or "",
+                "vote_average": round(float(data.get("vote_average") or 0), 1),
+                "backdrop_path": data.get("backdrop_path"),
+            }
         data = await self._get(f"/tv/{int(tmdb_id)}")
         return {
             "next_episode_to_air": self._episode_from_tmdb(data.get("next_episode_to_air")),
@@ -312,4 +459,3 @@ class TMDBClient:
             "status": data.get("status") or "",
             "status_label": STATUS_LABELS.get(data.get("status") or "", data.get("status") or "—"),
         }
-

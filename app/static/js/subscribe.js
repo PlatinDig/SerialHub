@@ -11,8 +11,8 @@ import {
   qualityBadge,
   setLoading,
   toast,
-} from "./core.js?v=1.4.5";
-import { emit, refreshSettings, refreshStats, refreshStatus, refreshSubscriptions, state } from "./store.js?v=1.4.5";
+} from "./core.js?v=1.5.0";
+import { emit, refreshSettings, refreshStats, refreshStatus, refreshSubscriptions, state } from "./store.js?v=1.5.0";
 
 const QUALITY_CHOICES = [
   { value: "any", label: "Любое" },
@@ -65,6 +65,8 @@ export async function openSubscribeModal(opts = {}) {
   const { release = null, existing = null, onDone } = opts;
   const series = opts.series || null;
   const editing = Boolean(existing);
+  const mediaType = series?.media_type === "movie" || opts.mediaType === "movie" ? "movie" : "series";
+  const isMovie = mediaType === "movie";
 
   if (!state.settings) {
     try {
@@ -87,7 +89,7 @@ export async function openSubscribeModal(opts = {}) {
     series?.source ||
     (series?.kinopoisk_id && !series?.tmdb_id ? "kinopoisk" : "tmdb");
   const hasSeries = Boolean(series?.tmdb_id || series?.kinopoisk_id || series?.source_id);
-  const seasonsAvailable = seasonNumbersFromSeries(series);
+  const seasonsAvailable = isMovie ? [] : seasonNumbersFromSeries(series);
 
   // Defaults -------------------------------------------------------------
   let selectedSeasons = new Set();
@@ -153,20 +155,35 @@ export async function openSubscribeModal(opts = {}) {
       </div>`
     : "";
 
+  const noun = isMovie ? "фильм" : "сериал";
+  const nounCap = isMovie ? "Фильм" : "Сериал";
   const seriesLine = hasSeries
-    ? `${esc(title)}${series.year ? ` · ${esc(series.year)}` : ""}${seasonsAvailable.length ? ` · ${seasonsAvailable.length} ${pluralRu(seasonsAvailable.length, "сезон", "сезона", "сезонов")}` : ""}`
-    : `«${esc(manualTitle || "Сериал")}»`;
+    ? `${esc(title)}${series.year ? ` · ${esc(series.year)}` : ""}${isMovie ? " · фильм" : seasonsAvailable.length ? ` · ${seasonsAvailable.length} ${pluralRu(seasonsAvailable.length, "сезон", "сезона", "сезонов")}` : ""}`
+    : `«${esc(manualTitle || nounCap)}»`;
 
-  const submitLabel = release ? "Скачать и подписаться" : "Создать подписку";
-  const summaryText = release
-    ? `Раздача сразу отправится в qBittorrent, а покрытые серии будут отмечены как скачанные. Дальше СериалХаб будет проверять новые серии каждые ${interval} ${pluralRu(interval, "минуту", "минуты", "минут")}.`
-    : `СериалХаб сразу поищет раздачи по выбранным сезонам и качеству, добавит лучшие в qBittorrent и будет проверять новые серии каждые ${interval} ${pluralRu(interval, "минуту", "минуты", "минут")}.`;
+  const submitLabel = isMovie
+    ? (release ? "Скачать фильм" : "Добавить фильм")
+    : (release ? "Скачать и подписаться" : "Создать подписку");
+  const summaryText = isMovie
+    ? (release
+      ? `Фильм сразу отправится в qBittorrent. Слежение поможет найти другую раздачу фильма, если текущая окажется недоступна.`
+      : `СериалХаб сразу поищет раздачи фильма по выбранному качеству, добавит лучшую в qBittorrent и применит метаданные в Jellyfin.`)
+    : (release
+      ? `Раздача сразу отправится в qBittorrent, а покрытые серии будут отмечены как скачанные. Дальше СериалХаб будет проверять новые серии каждые ${interval} ${pluralRu(interval, "минуту", "минуты", "минут")}.`
+      : `СериалХаб сразу поищет раздачи по выбранным сезонам и качеству, добавит лучшие в qBittorrent и будет проверять новые серии каждые ${interval} ${pluralRu(interval, "минуту", "минуты", "минут")}.`);
+
+  const seasonsField = isMovie
+    ? ""
+    : `<div class="field" style="margin-bottom:16px">
+        <div class="field-label"><span>Сезоны</span></div>
+        <div data-seasons-wrap>${seasonChipsHtml()}</div>
+      </div>`;
 
   const html = `
     <div class="modal-head">
       <div>
         <div class="eyebrow">${release ? "Загрузка раздачи" : "Новая подписка"}</div>
-        <h2>${release ? "Скачать раздачу" : "Отслеживать сериал"}</h2>
+        <h2>${release ? (isMovie ? "Скачать фильм" : "Скачать раздачу") : `Отслеживать ${noun}`}</h2>
         <p>${seriesLine}</p>
       </div>
       <button class="icon-btn modal-close" type="button" data-close-modal aria-label="Закрыть">${icon("x")}</button>
@@ -176,15 +193,12 @@ export async function openSubscribeModal(opts = {}) {
       <input type="hidden" name="title" value="${esc(manualTitle)}">
       ${hasSeries ? "" : `
         <div class="field" style="margin-bottom:16px">
-          <label class="field-label" for="sub-title-input">Название сериала для поиска</label>
-          <input class="input" id="sub-title-input" name="titleInput" type="text" value="${esc(manualTitle)}" placeholder="Например, Мажор" autocomplete="off" maxlength="300">
-          <div class="field-hint">По этому названию СериалХаб ищет раздачи. Пишите так, как сериал называется на трекерах.</div>
+          <label class="field-label" for="sub-title-input">Название ${isMovie ? "фильма" : "сериала"} для поиска</label>
+          <input class="input" id="sub-title-input" name="titleInput" type="text" value="${esc(manualTitle)}" placeholder="${isMovie ? "Например, Дюна" : "Например, Мажор"}" autocomplete="off" maxlength="300">
+          <div class="field-hint">По этому названию СериалХаб ищет раздачи. Пишите так, как ${noun} называется на трекерах.</div>
         </div>`}
 
-      <div class="field" style="margin-bottom:16px">
-        <div class="field-label"><span>Сезоны</span></div>
-        <div data-seasons-wrap>${seasonChipsHtml()}</div>
-      </div>
+      ${seasonsField}
 
       <div class="field" style="margin-bottom:16px">
         <div class="field-label"><span>Качество</span></div>
@@ -197,7 +211,7 @@ export async function openSubscribeModal(opts = {}) {
             </label>`
           ).join("")}
         </div>
-        <div class="field-hint">${release ? "Для будущих серий подписка будет искать раздачи выбранного качества." : "«Любое» берёт максимальное доступное качество."}</div>
+        <div class="field-hint">${isMovie ? (release ? "Если включено слежение, по этому качеству будет искаться замена раздаче." : "«Любое» берёт максимальное доступное качество.") : (release ? "Для будущих серий подписка будет искать раздачи выбранного качества." : "«Любое» берёт максимальное доступное качество.")}</div>
       </div>
 
       <div class="field" style="margin-bottom:16px">
@@ -210,7 +224,7 @@ export async function openSubscribeModal(opts = {}) {
         <input type="checkbox" name="monitored" checked>
         <span class="switch-track"></span>
         <span class="switch-text">
-          <strong>Следить за новыми сериями</strong>
+          <strong>${isMovie ? "Следить за наличием раздачи" : "Следить за новыми сериями"}</strong>
           <span>Если выключить, раздача просто скачается, а фоновые проверки выполняться не будут.</span>
         </span>
       </label>
@@ -230,7 +244,7 @@ export async function openSubscribeModal(opts = {}) {
   return openModal({
     html,
     size: "",
-    label: release ? "Скачать раздачу" : "Отслеживать сериал",
+    label: release ? "Скачать раздачу" : `Отслеживать ${noun}`,
     onMount({ modal, close }) {
       const form = modal.querySelector("[data-subscribe-form]");
       const errorBox = modal.querySelector("[data-form-error]");
@@ -259,7 +273,7 @@ export async function openSubscribeModal(opts = {}) {
         const titleInput = form.querySelector('[name="titleInput"]');
         const finalTitle = (titleInput ? titleInput.value : form.querySelector('[name="title"]').value || "").trim();
         if (!finalTitle) {
-          showError("Укажите название сериала");
+          showError(`Укажите название ${noun}`);
           if (titleInput) titleInput.focus();
           return;
         }
@@ -274,10 +288,11 @@ export async function openSubscribeModal(opts = {}) {
           metadata_source: hasSeries ? seriesSource : null,
           tmdb_id: hasSeries && seriesSource === "tmdb" ? (series.tmdb_id ?? series.source_id) : null,
           kinopoisk_id: hasSeries && seriesSource === "kinopoisk" ? (series.kinopoisk_id ?? series.source_id) : null,
+          media_type: mediaType,
           year: series?.year || null,
           poster_path: series?.poster_path || null,
           search_query: finalTitle,
-          seasons,
+          seasons: isMovie ? [] : seasons,
           quality: qualityValue,
           min_seeders: minSeedersValue,
           monitored,
@@ -312,7 +327,7 @@ export async function openSubscribeModal(opts = {}) {
         } catch (err) {
           setLoading(submit, false);
           if (err.status === 409) {
-            showError(err.message || "Этот сериал уже отслеживается");
+            showError(err.message || (isMovie ? "Этот фильм уже отслеживается" : "Этот сериал уже отслеживается"));
           } else {
             showError(err.message || "Не удалось создать подписку");
           }
@@ -327,9 +342,10 @@ export async function openSubscribeModal(opts = {}) {
 /* ---------------------------------------------------------------------- */
 
 function openEditModal(existing, onDone) {
+  const isMovie = (existing.media_type || "series") === "movie";
   const meta = existing.metadata || {};
   const counts = meta.season_episode_counts || {};
-  const seasonNums = Object.keys(counts)
+  const seasonNums = isMovie ? [] : Object.keys(counts)
     .map(Number)
     .filter((n) => Number.isFinite(n) && n >= 1)
     .sort((a, b) => a - b);
@@ -352,17 +368,17 @@ function openEditModal(existing, onDone) {
   const html = `
     <div class="modal-head">
       <div>
-        <div class="eyebrow">Настройки подписки</div>
+        <div class="eyebrow">${isMovie ? "Настройки фильма" : "Настройки подписки"}</div>
         <h2>${esc(existing.title)}</h2>
         <p>${esc(existing.search_query || existing.title)}</p>
       </div>
       <button class="icon-btn modal-close" type="button" data-close-modal aria-label="Закрыть">${icon("x")}</button>
     </div>
     <form class="modal-body" data-edit-form novalidate>
-      <div class="field" style="margin-bottom:16px">
+      ${isMovie ? "" : `<div class="field" style="margin-bottom:16px">
         <div class="field-label"><span>Сезоны</span></div>
         ${chips}
-      </div>
+      </div>`}
       <div class="field" style="margin-bottom:16px">
         <div class="field-label"><span>Качество</span></div>
         <div class="quality-options" role="radiogroup" aria-label="Качество">
@@ -379,7 +395,7 @@ function openEditModal(existing, onDone) {
         <input type="checkbox" name="monitored" ${existing.monitored ? "checked" : ""}>
         <span class="switch-track"></span>
         <span class="switch-text">
-          <strong>Следить за новыми сериями</strong>
+          <strong>${isMovie ? "Следить за наличием раздачи" : "Следить за новыми сериями"}</strong>
           <span>Выключите, чтобы приостановить фоновые проверки подписки.</span>
         </span>
       </label>
@@ -392,7 +408,7 @@ function openEditModal(existing, onDone) {
 
   return openModal({
     html,
-    label: "Настройки подписки",
+    label: isMovie ? "Настройки фильма" : "Настройки подписки",
     onMount({ modal, close }) {
       const form = modal.querySelector("[data-edit-form]");
       const errorBox = modal.querySelector("[data-form-error]");

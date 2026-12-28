@@ -284,7 +284,7 @@ export function safeHttpUrl(value, { allowRelative = false } = {}) {
   }
 }
 
-function mediaUrl(path, size) {
+function mediaSource(path) {
   if (!path) return null;
   let raw = String(path).trim();
   // Avoid mixed-content blocking when SerialHub is served over HTTPS.
@@ -292,7 +292,22 @@ function mediaUrl(path, size) {
   if (/^https?:\/\//i.test(raw)) return safeHttpUrl(raw);
   const relative = safeHttpUrl(raw, { allowRelative: true });
   if (!relative || !relative.startsWith("/")) return null;
-  return `${TMDB_IMG}/${size}${relative}`;
+  return relative;
+}
+
+/** Direct image host URL (used as the browser-side fallback if SerialHub's proxy fails). */
+export function mediaFallbackUrl(path, size = "w342") {
+  const source = mediaSource(path);
+  if (!source) return null;
+  if (/^https?:\/\//i.test(source)) return source;
+  return `${TMDB_IMG}/${size}${source}`;
+}
+
+function mediaUrl(path, size) {
+  const source = mediaSource(path);
+  if (!source) return null;
+  const params = new URLSearchParams({ path: source, size });
+  return `/api/images?${params.toString()}`;
 }
 
 export function posterUrl(path, size = "w342") {
@@ -301,6 +316,18 @@ export function posterUrl(path, size = "w342") {
 
 export function backdropUrl(path, size = "w1280") {
   return mediaUrl(path, size);
+}
+
+function fallbackAttr(path, size, url) {
+  const fallback = mediaFallbackUrl(path, size);
+  if (!fallback || fallback === url) return "";
+  return ` data-fallback="${esc(fallback)}"`;
+}
+
+export function backdropHtml(path, size = "w1280") {
+  const url = backdropUrl(path, size);
+  if (!url) return "";
+  return `<div class="detail-backdrop"><img src="${esc(url)}"${fallbackAttr(path, size, url)} alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer"></div>`;
 }
 
 export const QUALITY_LABELS = {
@@ -323,17 +350,18 @@ export function posterBlock(posterPath, title, { size = "w342", showShade = true
   const url = posterUrl(posterPath, size);
   const fallback = `<div class="poster-fallback">${icon("film")}<span>${esc(title || "Без постера")}</span></div>`;
   if (!url) return fallback;
-  return `<img src="${esc(url)}" alt="Постер «${esc(title)}»" loading="lazy" decoding="async" referrerpolicy="no-referrer">${fallback}${showShade ? '<div class="poster-shade"></div>' : ""}`;
+  return `<img src="${esc(url)}"${fallbackAttr(posterPath, size, url)} alt="Постер «${esc(title)}»" loading="lazy" decoding="async" referrerpolicy="no-referrer">${fallback}${showShade ? '<div class="poster-shade"></div>' : ""}`;
 }
 
-/* The fallback sits behind the image (z-index) and stays visible if loading fails
- * and the global error listener removes the broken <img>. */
+/* The fallback sits behind the image (z-index) and stays visible if loading fails.
+ * The global error listener first retries the direct image-host URL, then removes
+ * the broken <img> so the placeholder shows through. */
 export function posterHtml(posterPath, title) {
   const url = posterUrl(posterPath, "w342");
   if (!url) {
     return `<div class="poster-fallback">${icon("film")}<span>${esc(title || "Без постера")}</span></div>`;
   }
-  return `<div class="poster-fallback">${icon("film")}<span>${esc(title || "Без постера")}</span></div><img src="${esc(url)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer">`;
+  return `<div class="poster-fallback">${icon("film")}<span>${esc(title || "Без постера")}</span></div><img src="${esc(url)}"${fallbackAttr(posterPath, "w342", url)} alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer">`;
 }
 
 export function parsedSummary(parsed) {

@@ -17,7 +17,7 @@ import {
   seasonsLabel,
   setLoading,
   toast,
-} from "./core.js?v=1.4.5";
+} from "./core.js?v=1.5.0";
 import {
   emit,
   on,
@@ -26,13 +26,13 @@ import {
   refreshSubscriptions,
   runCheckAll,
   state,
-} from "./store.js?v=1.4.5";
-import { downloadCardHtml } from "./overview.js?v=1.4.5";
-import { openSubscribeModal } from "./subscribe.js?v=1.4.5";
+} from "./store.js?v=1.5.0";
+import { downloadCardHtml } from "./overview.js?v=1.5.0";
+import { openSubscribeModal } from "./subscribe.js?v=1.5.0";
 
 export function registerSubscriptions(register) {
   register("subscriptions", {
-    title: "Мои сериалы",
+    title: "Мои сериалы и фильмы",
     nav: "subscriptions",
     render: renderSubscriptions,
   });
@@ -96,17 +96,18 @@ function nextEpisodeHtml(sub) {
 }
 
 function subCardHtml(sub) {
-  const aired = airedCountOf(sub);
-  const covered = Number(sub.covered_episodes || 0);
-  const pct = aired > 0 ? Math.min(100, Math.round((covered / aired) * 100)) : 0;
+  const isMovie = (sub.media_type || "series") === "movie";
   const downloads = sub.downloads || [];
+  const aired = isMovie ? 0 : airedCountOf(sub);
+  const covered = Number(sub.covered_episodes || 0);
+  let pct = aired > 0 ? Math.min(100, Math.round((covered / aired) * 100)) : 0;
   const checked = sub.last_checked_at ? `Проверено ${relativeTime(sub.last_checked_at)}` : "Ещё не проверялось";
   const nextCheck = sub.monitored && sub.next_check_at ? `следующая проверка ${relativeTime(sub.next_check_at)}` : "автопроверки выключены";
   const isError = sub.last_status === "error";
   const note = sub.last_error;
 
   const chips = [
-    `<span class="sub-chip">${icon("film")} ${esc(seasonsLabel(sub.seasons))}</span>`,
+    `<span class="sub-chip">${icon(isMovie ? "film" : "tv")} ${esc(isMovie ? "Фильм" : seasonsLabel(sub.seasons))}</span>`,
     `<span class="sub-chip">${icon("clock")} ${esc(checked)}</span>`,
     `<span class="sub-chip">${icon("refresh")} ${esc(nextCheck)}</span>`,
   ];
@@ -116,9 +117,30 @@ function subCardHtml(sub) {
   const metaId = metaSource === "kinopoisk"
     ? (sub.kinopoisk_id ? `Кинопоиск #${esc(sub.kinopoisk_id)}` : null)
     : (sub.tmdb_id ? `TMDB #${esc(sub.tmdb_id)}` : null);
-  const progressLabel = aired > 0
-    ? `Покрыто <strong>${covered}</strong> из <strong>${aired}</strong> ${pluralRu(aired, "вышедшей серии", "вышедших серий", "вышедших серий")}`
-    : `Скачано серий: <strong>${covered}</strong>${metaId ? " · данные о сериях появятся после проверки источника метаданных" : ""}`;
+  let progressLabel;
+  if (isMovie) {
+    const completedMovie = downloads.some((d) => d.status === "completed");
+    const latestMovie = downloads
+      .slice()
+      .sort((a, b) => String(b.added_at || "").localeCompare(String(a.added_at || "")))[0];
+    if (completedMovie) {
+      pct = 100;
+      progressLabel = "Фильм скачан и готов для Jellyfin";
+    } else if (latestMovie) {
+      pct = Math.max(1, Math.round((Number(latestMovie.progress) || 0) * 100));
+      progressLabel = `Загрузка фильма: <strong>${pct}%</strong>`;
+    } else if (sub.movie_downloaded) {
+      pct = 100;
+      progressLabel = "Раздача фильма добавлена в загрузки";
+    } else {
+      pct = 0;
+      progressLabel = "Раздача фильма ещё не найдена";
+    }
+  } else {
+    progressLabel = aired > 0
+      ? `Покрыто <strong>${covered}</strong> из <strong>${aired}</strong> ${pluralRu(aired, "вышедшей серии", "вышедших серий", "вышедших серий")}`
+      : `Скачано серий: <strong>${covered}</strong>${metaId ? " · данные о сериях появятся после проверки источника метаданных" : ""}`;
+  }
   const jf = sub.jellyfin || null;
   const jfConfigured = Boolean(state.status?.jellyfin?.configured);
   const jfChip = jf
@@ -139,8 +161,8 @@ function subCardHtml(sub) {
             </div>
           </div>
           <div class="sub-actions">
-            <button class="btn btn-sm btn-soft" type="button" data-action="check" data-id="${esc(sub.id)}" title="Проверить новые серии сейчас">${icon("refresh")} Проверить</button>
-            <button class="btn btn-sm" type="button" data-action="edit" data-id="${esc(sub.id)}" title="Изменить сезоны, качество и сидеров">${icon("sliders")} Настроить</button>
+            <button class="btn btn-sm btn-soft" type="button" data-action="check" data-id="${esc(sub.id)}" title="${isMovie ? "Проверить наличие раздачи сейчас" : "Проверить новые серии сейчас"}">${icon("refresh")} Проверить</button>
+            <button class="btn btn-sm" type="button" data-action="edit" data-id="${esc(sub.id)}" title="${isMovie ? "Изменить качество и сидеров" : "Изменить сезоны, качество и сидеров"}">${icon("sliders")} Настроить</button>
             <button class="btn btn-sm" type="button" data-action="toggle" data-id="${esc(sub.id)}" title="${sub.monitored ? "Приостановить автопроверки" : "Возобновить автопроверки"}">${icon(sub.monitored ? "pause" : "play")} ${sub.monitored ? "Пауза" : "Включить"}</button>
             ${jfConfigured ? `<button class="btn btn-sm" type="button" data-action="jellyfin" data-id="${esc(sub.id)}" title="Проставить название, постер, год и описание в Jellyfin">${icon("tv")} Jellyfin</button>` : ""}
             <button class="icon-btn" type="button" data-action="delete" data-id="${esc(sub.id)}" title="Удалить подписку" aria-label="Удалить подписку">${icon("trash")}</button>
@@ -162,7 +184,7 @@ function subCardHtml(sub) {
           <div class="progress progress-lg"><div class="progress-bar ${pct >= 100 ? "is-done" : ""}" style="width:${pct}%"></div></div>
         </div>
 
-        ${nextEpisodeHtml(sub)}
+        ${isMovie ? "" : nextEpisodeHtml(sub)}
 
         ${note
           ? `<div class="sub-error ${isError ? "" : "is-warn"}">${icon(isError ? "alert-circle" : "alert-triangle")}<span>${esc(note)}</span></div>`
@@ -173,7 +195,7 @@ function subCardHtml(sub) {
               <div class="sub-downloads-label">Загрузки · ${downloads.length}</div>
               ${downloads.map((dl) => downloadCardHtml(dl)).join("")}
             </div>`
-          : `<div class="dl-empty small">Загрузок по этой подписке пока нет.${sub.monitored ? " Нажмите «Проверить», чтобы найти вышедшие серии." : ""}</div>`}
+          : `<div class="dl-empty small">Загрузок по этой подписке пока нет.${sub.monitored ? (isMovie ? " Нажмите «Проверить», чтобы найти раздачу фильма." : " Нажмите «Проверить», чтобы найти вышедшие серии.") : ""}</div>`}
       </div>
     </div>`;
 }
@@ -183,7 +205,7 @@ function emptyStateHtml() {
     <div class="empty">
       <div class="empty-icon">${icon("tv")}</div>
       <h3>Пока нет подписок</h3>
-      <p>Найдите российский сериал в каталоге или через поиск раздач и нажмите «Отслеживать». СериалХаб скачает вышедшие серии и будет автоматически добавлять новые.</p>
+      <p>Найдите сериал или фильм в каталоге либо через поиск раздач и нажмите «Отслеживать». СериалХаб скачает вышедшие серии и фильмы, а новые серии будет автоматически добавлять.</p>
       <div class="form-actions" style="justify-content:center">
         <a class="btn btn-primary" href="#/catalog">${icon("tv")} Открыть каталог</a>
         <a class="btn" href="#/catalog?tab=torrents">${icon("magnet")} Искать раздачи</a>
@@ -199,8 +221,8 @@ async function renderSubscriptions(root) {
     <div class="page-head">
       <div>
         <div class="eyebrow">Библиотека</div>
-        <h1>Мои сериалы</h1>
-        <p>Подписки проверяются автоматически. Здесь видно, какие серии уже скачаны, что происходит в qBittorrent и когда выйдет следующая серия.</p>
+        <h1>Мои сериалы и фильмы</h1>
+        <p>Подписки проверяются автоматически. Здесь видно, какие серии и фильмы уже скачаны, что происходит в qBittorrent и когда выйдет следующая серия.</p>
       </div>
       <div class="page-head-actions">
         <button class="btn" type="button" data-refresh-list>${icon("refresh")} Обновить</button>
@@ -317,6 +339,8 @@ async function renderSubscriptions(root) {
           toast(`Проверка не удалась: ${check.message || "неизвестная ошибка"}`, "error", 6500);
         } else if (check.grabbed?.length) {
           toast(`«${sub.title}»: добавлено новых раздач — ${check.grabbed.length}`, "success", 5500);
+        } else if ((sub.media_type || "series") === "movie") {
+          toast(`«${sub.title}»: раздача фильма не найдена`, "info", 4200);
         } else {
           toast(`«${sub.title}»: новых серий не найдено`, "info", 4200);
         }

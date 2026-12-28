@@ -1,8 +1,8 @@
-/* СериалХаб — карточка сериала (детали TMDB / Кинопоиска + раздачи + сезоны) */
+/* СериалХаб — карточка сериала или фильма (детали TMDB / Кинопоиска + раздачи + сезоны) */
 
 import {
   api,
-  backdropUrl,
+  backdropHtml,
   describeAirDate,
   esc,
   formatBytes,
@@ -15,9 +15,9 @@ import {
   qualityBadge,
   safeHttpUrl,
   toast,
-} from "./core.js?v=1.4.5";
-import { emit, refreshSubscriptions, state } from "./store.js?v=1.4.5";
-import { openSubscribeModal } from "./subscribe.js?v=1.4.5";
+} from "./core.js?v=1.5.0";
+import { emit, refreshSubscriptions, state } from "./store.js?v=1.5.0";
+import { openSubscribeModal } from "./subscribe.js?v=1.5.0";
 
 function localToday() {
   const d = new Date();
@@ -36,14 +36,28 @@ function subSource(sub) {
   return sub.kinopoisk_id && !sub.tmdb_id ? "kinopoisk" : "tmdb";
 }
 
-function trackedSubFor(source, seriesId) {
+function trackedSubFor(source, seriesId, mediaType = "series") {
   const key = source === "kinopoisk" ? "kinopoisk" : "tmdb";
   const field = key === "kinopoisk" ? "kinopoisk_id" : "tmdb_id";
+  const wantedType = mediaType === "movie" ? "movie" : "series";
   return (
     (state.subscriptions?.items || []).find(
-      (s) => subSource(s) === key && Number(s[field]) === Number(seriesId)
+      (s) =>
+        subSource(s) === key &&
+        (s.media_type || "series") === wantedType &&
+        Number(s[field]) === Number(seriesId)
     ) || null
   );
+}
+
+function formatRuntime(minutes) {
+  const value = Number(minutes);
+  if (!Number.isFinite(value) || value <= 0) return "";
+  const hours = Math.floor(value / 60);
+  const mins = Math.round(value % 60);
+  if (hours && mins) return `${hours} ч ${mins} мин`;
+  if (hours) return `${hours} ч`;
+  return `${mins} мин`;
 }
 
 function episodeItemHtml(ep, today) {
@@ -56,11 +70,13 @@ function episodeItemHtml(ep, today) {
     </div>`;
 }
 
-export function openSeriesDetail(seriesId, source = "tmdb") {
+export function openSeriesDetail(seriesId, source = "tmdb", mediaType = "series") {
   const metaSource = source === "kinopoisk" ? "kinopoisk" : "tmdb";
+  const metaMediaType = mediaType === "movie" ? "movie" : "series";
+  const isMovie = metaMediaType === "movie";
   const entry = openModal({
     size: "modal-xl",
-    label: "Сериал",
+    label: isMovie ? "Фильм" : "Сериал",
     html: `
       <button class="icon-btn detail-close" type="button" data-close-modal aria-label="Закрыть">${icon("x")}</button>
       <div data-detail-root>
@@ -74,7 +90,7 @@ export function openSeriesDetail(seriesId, source = "tmdb") {
             <div class="skel" style="height:14px;width:50%"></div>
           </div>
         </div>
-        <div class="detail-body"><div class="page-loading" style="min-height:160px"><div class="spinner"></div><span>Загружаем данные сериала…</span></div></div>
+        <div class="detail-body"><div class="page-loading" style="min-height:160px"><div class="spinner"></div><span>Загружаем данные ${isMovie ? "фильма" : "сериала"}…</span></div></div>
       </div>`,
     onMount({ modal, close }) {
       const root = modal.querySelector("[data-detail-root]");
@@ -82,14 +98,18 @@ export function openSeriesDetail(seriesId, source = "tmdb") {
       let selectedSeason = null;
       let releasesData = null;
 
+      const detailMediaType = () =>
+        (details?.media_type || metaMediaType) === "movie" ? "movie" : "series";
+
       const subFor = () =>
-        trackedSubFor(details?.source || metaSource, details?.source_id ?? seriesId);
+        trackedSubFor(details?.source || metaSource, details?.source_id ?? seriesId, detailMediaType());
 
       const syncTracked = () => {
         if (!details) return;
         const sub = subFor();
         const btn = root.querySelector("[data-track-btn]");
         if (!btn) return;
+        const noun = detailMediaType() === "movie" ? "фильм" : "сериал";
         if (sub) {
           btn.className = "btn btn-success";
           btn.innerHTML = `${icon("check")} ${sub.monitored ? "Уже отслеживается" : "Подписка приостановлена"} · настроить`;
@@ -97,7 +117,7 @@ export function openSeriesDetail(seriesId, source = "tmdb") {
           btn.dataset.subId = String(sub.id);
         } else {
           btn.className = "btn btn-primary";
-          btn.innerHTML = `${icon("bell")} Отслеживать сериал`;
+          btn.innerHTML = `${icon("bell")} Отслеживать ${noun}`;
           btn.dataset.mode = "create";
           delete btn.dataset.subId;
         }
@@ -128,10 +148,15 @@ export function openSeriesDetail(seriesId, source = "tmdb") {
         if (!box) return;
         if (sub) {
           box.hidden = false;
-          const nextDate = sub.next_episode
-            ? ` · следующая серия ${sub.next_episode.air_date ? esc(formatDate(sub.next_episode.air_date, { short: true })) : "дата уточняется"}`
-            : "";
-          box.innerHTML = `${icon("check-circle")}<span>В подписках: ${esc(pluralLabel(sub))} · скачано серий: ${Number(sub.covered_episodes || 0)}${nextDate}</span>`;
+          if ((sub.media_type || detailMediaType()) === "movie") {
+            const stateText = sub.movie_downloaded ? "раздача фильма добавлена в загрузки" : "раздача фильма пока не найдена";
+            box.innerHTML = `${icon("check-circle")}<span>В подписках: фильм · ${esc(stateText)}</span>`;
+          } else {
+            const nextDate = sub.next_episode
+              ? ` · следующая серия ${sub.next_episode.air_date ? esc(formatDate(sub.next_episode.air_date, { short: true })) : "дата уточняется"}`
+              : "";
+            box.innerHTML = `${icon("check-circle")}<span>В подписках: ${esc(pluralLabel(sub))} · скачано серий: ${Number(sub.covered_episodes || 0)}${nextDate}</span>`;
+          }
         } else {
           box.hidden = true;
           box.innerHTML = "";
@@ -149,44 +174,35 @@ export function openSeriesDetail(seriesId, source = "tmdb") {
         const d = details;
         const dSource = d.source || metaSource;
         const dId = d.source_id ?? seriesId;
+        const dIsMovie = (d.media_type || metaMediaType) === "movie";
+        const noun = dIsMovie ? "фильм" : "сериал";
         const externalLink = dSource === "kinopoisk"
-          ? `<a class="btn btn-ghost" href="https://www.kinopoisk.ru/series/${Number(dId)}/" target="_blank" rel="noopener noreferrer">${icon("external")} Кинопоиск</a>`
-          : `<a class="btn btn-ghost" href="https://www.themoviedb.org/tv/${Number(dId)}?language=ru-RU" target="_blank" rel="noopener noreferrer">${icon("external")} TMDB</a>`;
-        const backdrop = backdropUrl(d.backdrop_path, "w1280");
+          ? `<a class="btn btn-ghost" href="https://www.kinopoisk.ru/${dIsMovie ? "film" : "series"}/${Number(dId)}/" target="_blank" rel="noopener noreferrer">${icon("external")} Кинопоиск</a>`
+          : `<a class="btn btn-ghost" href="https://www.themoviedb.org/${dIsMovie ? "movie" : "tv"}/${Number(dId)}?language=ru-RU" target="_blank" rel="noopener noreferrer">${icon("external")} TMDB</a>`;
+        const backdrop = backdropHtml(d.backdrop_path, "w1280");
         const seasons = (d.seasons || []).slice().sort((a, b) => Number(a.season_number) - Number(b.season_number));
         const facts = [];
         if (d.year) facts.push(`<span class="badge">${esc(d.year)}</span>`);
         if (d.status_label) facts.push(`<span class="badge badge-blue">${esc(d.status_label)}</span>`);
-        if (d.number_of_seasons) facts.push(`<span class="badge">${esc(d.number_of_seasons)} ${pluralRu(d.number_of_seasons, "сезон", "сезона", "сезонов")}</span>`);
-        if (d.number_of_episodes) facts.push(`<span class="badge">${esc(d.number_of_episodes)} ${pluralRu(d.number_of_episodes, "серия", "серии", "серий")}</span>`);
+        if (dIsMovie) {
+          const runtime = formatRuntime(d.runtime);
+          if (runtime) facts.push(`<span class="badge">${esc(runtime)}</span>`);
+        } else {
+          if (d.number_of_seasons) facts.push(`<span class="badge">${esc(d.number_of_seasons)} ${pluralRu(d.number_of_seasons, "сезон", "сезона", "сезонов")}</span>`);
+          if (d.number_of_episodes) facts.push(`<span class="badge">${esc(d.number_of_episodes)} ${pluralRu(d.number_of_episodes, "серия", "серии", "серий")}</span>`);
+        }
         if (d.vote_average) facts.push(`<span class="badge badge-amber">${icon("star")} ${Number(d.vote_average).toFixed(1)}</span>`);
         (d.genres || []).slice(0, 4).forEach((g) => facts.push(`<span class="badge">${esc(g)}</span>`));
 
         const nextEp = d.next_episode_to_air;
         const nextAirLabel = nextEp?.air_date ? describeAirDate(nextEp.air_date) : "дата уточняется";
-        const nextLine = nextEp
+        const nextLine = !dIsMovie && nextEp
           ? `<div class="sub-next ${nextEp.air_date === localToday() ? "is-today" : ""}" style="margin-bottom:14px">${icon("calendar")}<span>Следующая серия: <strong>С${esc(nextEp.season_number)}E${esc(String(nextEp.episode_number).padStart(2, "0"))}</strong>${nextEp.name ? ` — ${esc(nextEp.name)}` : ""} · ${esc(nextAirLabel)}${nextEp.air_date ? ` (${esc(formatDate(nextEp.air_date, { short: true }))})` : ""}</span></div>`
           : "";
 
-        root.innerHTML = `
-          <div class="detail-hero">
-            ${backdrop ? `<div class="detail-backdrop" style="background-image:url('${esc(backdrop)}')"></div>` : ""}
-            <div class="detail-poster">${posterHtml(d.poster_path, d.title)}</div>
-            <div class="detail-info">
-              <h2>${esc(d.title)}</h2>
-              ${d.original_title && d.original_title !== d.title ? `<div class="detail-original">${esc(d.original_title)}${d.networks?.length ? ` · ${esc(d.networks.join(", "))}` : ""}</div>` : d.networks?.length ? `<div class="detail-original">${esc(d.networks.join(", "))}</div>` : ""}
-              <div class="detail-facts">${facts.join("")}</div>
-              <p class="detail-overview">${esc(d.overview || "Описание пока не заполнено на русском языке.")}</p>
-              <div class="hero-actions">
-                <button class="btn btn-primary" type="button" data-track-btn data-mode="create">${icon("bell")} Отслеживать сериал</button>
-                ${externalLink}
-              </div>
-              <div class="info-box" data-tracked-note hidden style="margin-top:14px;padding:10px 12px;font-size:12.5px"></div>
-            </div>
-          </div>
-          <div class="detail-body">
-            ${nextLine}
-            <section>
+        const seasonsSection = dIsMovie
+          ? ""
+          : `<section>
               <div class="detail-section-head">
                 <h3>Сезоны и серии</h3>
                 <span class="muted">${seasons.length ? `Сезонов: ${seasons.length}` : ""}</span>
@@ -200,7 +216,27 @@ export function openSeriesDetail(seriesId, source = "tmdb") {
                     .join("")}</div>
                    <div data-episodes-wrap></div>`
                 : `<div class="field-hint">Информация о сезонах пока недоступна.</div>`}
-            </section>
+            </section>`;
+
+        root.innerHTML = `
+          <div class="detail-hero">
+            ${backdrop}
+            <div class="detail-poster">${posterHtml(d.poster_path, d.title)}</div>
+            <div class="detail-info">
+              <h2>${esc(d.title)}</h2>
+              ${d.original_title && d.original_title !== d.title ? `<div class="detail-original">${esc(d.original_title)}${d.networks?.length ? ` · ${esc(d.networks.join(", "))}` : ""}</div>` : d.networks?.length ? `<div class="detail-original">${esc(d.networks.join(", "))}</div>` : ""}
+              <div class="detail-facts">${facts.join("")}</div>
+              <p class="detail-overview">${esc(d.overview || "Описание пока не заполнено на русском языке.")}</p>
+              <div class="hero-actions">
+                <button class="btn btn-primary" type="button" data-track-btn data-mode="create">${icon("bell")} Отслеживать ${noun}</button>
+                ${externalLink}
+              </div>
+              <div class="info-box" data-tracked-note hidden style="margin-top:14px;padding:10px 12px;font-size:12.5px"></div>
+            </div>
+          </div>
+          <div class="detail-body">
+            ${nextLine}
+            ${seasonsSection}
             <section>
               <div class="detail-section-head">
                 <h3>Раздачи на трекерах</h3>
@@ -266,11 +302,12 @@ export function openSeriesDetail(seriesId, source = "tmdb") {
           : "";
 
         if (!releases.length) {
+          const noun = detailMediaType() === "movie" ? "фильма" : "сериала";
           wrap.innerHTML = `${warningsHtml}
             <div class="empty" style="padding:30px 20px">
               <div class="empty-icon">${icon("search")}</div>
               <h3>Раздачи не найдены</h3>
-              <p>На Rutor не нашлось подходящих раздач по названию сериала. Попробуйте поиск по раздачам вручную — возможно, сериал записан там иначе.</p>
+              <p>На Rutor не нашлось подходящих раздач по названию ${noun}. Попробуйте поиск по раздачам вручную — возможно, ${noun} записан там иначе.</p>
               <button class="btn btn-soft btn-sm" type="button" data-goto-torrents>${icon("magnet")} Искать в раздачах</button>
             </div>`;
         } else {
@@ -312,6 +349,7 @@ export function openSeriesDetail(seriesId, source = "tmdb") {
             if (!release) return;
             openSubscribeModal({
               series: details,
+              mediaType: detailMediaType(),
               release,
               onDone: async () => {
                 await refreshSubscriptions();
@@ -333,17 +371,21 @@ export function openSeriesDetail(seriesId, source = "tmdb") {
 
       (async () => {
         try {
-          details = await api(`/series/${Number(seriesId)}`, { query: { source: metaSource } });
+          details = await api(`/series/${Number(seriesId)}`, {
+            query: { source: metaSource, media_type: metaMediaType },
+          });
           if (!modal.isConnected) return;
           if (!state.subscriptions) await refreshSubscriptions();
           renderDetails();
         } catch (err) {
           if (!modal.isConnected) return;
-          root.innerHTML = `<div class="detail-body"><div class="error-box">${icon("alert-circle")}<span>${esc(err.message || "Не удалось загрузить сериал")}</span></div></div>`;
+          root.innerHTML = `<div class="detail-body"><div class="error-box">${icon("alert-circle")}<span>${esc(err.message || `Не удалось загрузить ${isMovie ? "фильм" : "сериал"}`)}</span></div></div>`;
           return;
         }
         try {
-          const releases = await api(`/series/${Number(seriesId)}/releases`, { query: { source: metaSource } });
+          const releases = await api(`/series/${Number(seriesId)}/releases`, {
+            query: { source: metaSource, media_type: metaMediaType },
+          });
           if (!modal.isConnected) return;
           releasesData = releases;
           renderReleases(releases);

@@ -12,10 +12,9 @@ import {
   formatEta,
   formatSpeed,
   icon,
-  posterUrl,
   relativeTime,
-} from "./core.js?v=1.4.5";
-import { emit, on, refreshStats, refreshSubscriptions, state } from "./store.js?v=1.4.5";
+} from "./core.js?v=1.5.0";
+import { emit, on, refreshStats, refreshSubscriptions, state } from "./store.js?v=1.5.0";
 
 export function registerOverview(register) {
   register("overview", {
@@ -55,17 +54,17 @@ function onboardingHtml({ qbitOk, metaOk, hasSubs }) {
   if (qbitOk && metaOk && hasSubs) return "";
   const steps = [
     { done: qbitOk, title: "Подключить qBittorrent", text: "Адрес WebUI, API-ключ или логин и пароль в настройках" },
-    { done: metaOk, title: "Добавить ключ метаданных", text: "TMDB или Кинопоиск: каталог, постеры и даты выхода серий" },
-    { done: hasSubs, title: "Выбрать первый сериал", text: "Подписка сама найдёт и скачает серии" },
+    { done: metaOk, title: "Добавить ключ метаданных", text: "TMDB или Кинопоиск: каталог сериалов и фильмов, постеры и даты выхода" },
+    { done: hasSubs, title: "Выбрать сериал или фильм", text: "Подписка сама найдёт и скачает вышедшие серии или фильм" },
     { done: false, title: "Подключить Jellyfin", text: "Укажите папку сохранения как корень медиатеки" },
   ];
   let title = "Настройте СериалХаб за пару минут";
-  let text = "Осталось подключить сервисы — и новые серии любимых российских сериалов будут появляться в Jellyfin без вашего участия.";
+  let text = "Осталось подключить сервисы — и новые серии любимых сериалов и фильмы будут появляться в Jellyfin без вашего участия.";
   let actions = `<a class="btn btn-primary" href="#/settings">${icon("sliders")} Открыть настройки</a><a class="btn" href="#/catalog?tab=torrents">${icon("magnet")} Поиск раздач</a>`;
   if (qbitOk && metaOk && !hasSubs) {
     title = "Всё готово для первой подписки";
-    text = "Найдите сериал в каталоге или через поиск раздач, нажмите «Отслеживать» — СериалХаб скачает вышедшие серии и будет следить за новыми.";
-    actions = `<a class="btn btn-primary" href="#/catalog">${icon("tv")} Выбрать сериал</a><a class="btn" href="#/catalog?tab=torrents">${icon("magnet")} Искать раздачи</a>`;
+    text = "Найдите сериал или фильм в каталоге либо через поиск раздач, нажмите «Отслеживать» — СериалХаб скачает вышедшие серии и будет следить за новыми.";
+    actions = `<a class="btn btn-primary" href="#/catalog">${icon("tv")} Выбрать сериал или фильм</a><a class="btn" href="#/catalog?tab=torrents">${icon("magnet")} Искать раздачи</a>`;
   } else if (qbitOk && !metaOk) {
     actions = `<a class="btn btn-primary" href="#/settings">${icon("key")} Добавить ключ метаданных</a><a class="btn" href="#/catalog?tab=torrents">${icon("magnet")} Искать раздачи</a>`;
   } else if (!qbitOk) {
@@ -96,8 +95,8 @@ function heroHtml() {
     <section class="hero">
       <div>
         <div class="eyebrow">СериалХаб · qBittorrent · Jellyfin</div>
-        <h1>Сериалы качаются сами.<br><em>Новые серии — без рутины.</em></h1>
-        <p>Ищите российские сериалы, отправляйте раздачи в qBittorrent одним кликом. СериалХаб следит за выходом новых серий и докачивает только то, чего ещё нет.</p>
+        <h1>Сериалы и фильмы качаются сами.<br><em>Новые серии — без рутины.</em></h1>
+        <p>Ищите российские и иностранные сериалы и фильмы, отправляйте раздачи в qBittorrent одним кликом. СериалХаб следит за выходом новых серий и докачивает только то, чего ещё нет.</p>
         <div class="hero-actions">
           <a class="btn btn-primary btn-lg" href="#/catalog">${icon("tv")} Открыть каталог</a>
           <a class="btn btn-lg" href="#/catalog?tab=torrents">${icon("magnet")} Искать раздачи</a>
@@ -136,7 +135,7 @@ function statsHtml(stats) {
       icon: "check-circle",
       value: stats.episodes_downloaded,
       label: "Серий скачано",
-      extra: "Учтено по покрытию сезонов",
+      extra: `Учтено по покрытию сезонов · фильмов: ${Number(stats.movies_downloaded || 0)}`,
     },
     {
       tone: "purple",

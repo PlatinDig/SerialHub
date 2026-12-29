@@ -1,6 +1,6 @@
 services:
   serialhub:
-    image: platondig/serialhub:1.6.0
+    image: platondig/serialhub:1.6.1
     build: .
     container_name: serialhub
     restart: unless-stopped

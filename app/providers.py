@@ -374,6 +374,83 @@ def _is_cloudflare_challenge(html: str) -> bool:
     return "just a moment" in low or "cf-chl" in low or "challenge-platform" in low
 
 
+_MEDIA_TYPES = ("series", "movie")
+_CATEGORIES = ("russian", "foreign", "all")
+
+
+def rutor_category_ids(media_type: str | None = None, category: str | None = None) -> tuple[int, ...]:
+    """Map the app's catalog filters to Rutor search category IDs.
+
+    Rutor categories used here:
+      1  — зарубежные фильмы
+      4  — зарубежные сериалы
+      5  — наши фильмы
+      16 — наши сериалы
+      0  — любая категория (когда тип/категория не выбраны)
+    """
+    media = media_type if media_type in _MEDIA_TYPES else None
+    cat = category if category in _CATEGORIES else None
+    if cat is None or cat == "all":
+        if media == "movie":
+            return (1, 5)
+        if media == "series":
+            return (4, 16)
+        return (0,)
+    if cat == "russian":
+        if media == "movie":
+            return (5,)
+        if media == "series":
+            return (16,)
+        return (5, 16)
+    if cat == "foreign":
+        if media == "movie":
+            return (1,)
+        if media == "series":
+            return (4,)
+        return (1, 4)
+    return (0,)
+
+
+def prowlarr_categories(media_type: str | None = None) -> str:
+    """Prowlarr's Newznab categories: 2000 — Movies, 5000 — TV."""
+    if media_type == "movie":
+        return "2000"
+    if media_type == "series":
+        return "5000"
+    return "2000,5000"
+
+
+def infer_media_scope(
+    metadata: dict[str, Any] | None,
+    media_type: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Return (media_type, category) for a metadata card or stored subscription."""
+    data = metadata or {}
+    media = data.get("media_type") or media_type
+    media = media if media in _MEDIA_TYPES else None
+    is_russian = data.get("is_russian")
+    if not isinstance(is_russian, bool):
+        language = str(data.get("original_language") or "").strip().lower()
+        countries = data.get("origin_country") or data.get("production_countries") or []
+        codes: set[str] = set()
+        if isinstance(countries, (list, tuple, set)):
+            for entry in countries:
+                if isinstance(entry, dict):
+                    code = entry.get("iso_3166_1") or entry.get("code") or entry.get("name")
+                else:
+                    code = entry
+                if code:
+                    codes.add(str(code).strip().upper())
+        if "RU" in codes or language == "ru":
+            is_russian = True
+        elif language or codes:
+            is_russian = False
+        else:
+            is_russian = None
+    category = None if is_russian is None else ("russian" if is_russian else "foreign")
+    return media, category
+
+
 class RutorProvider:
     name = "rutor"
     label = "Rutor"
@@ -382,23 +459,40 @@ class RutorProvider:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
 
-    async def search(self, query: str, client: httpx.AsyncClient | None = None) -> list[Release]:
+    async def search(
+        self,
+        query: str,
+        client: httpx.AsyncClient | None = None,
+        *,
+        media_type: str | None = None,
+        category: str | None = None,
+    ) -> list[Release]:
         query = query.strip()
         if not query:
             return []
-        url = f"{self.base_url}/search/0/16/000/0/{quote(query, safe='')}"
+        category_ids = rutor_category_ids(media_type, category)
         owns_client = client is None
         http = client or httpx.AsyncClient(timeout=self.timeout, follow_redirects=True, headers={"User-Agent": USER_AGENT})
+        collected: list[Release] = []
+        last_error: ProviderError | None = None
         try:
-            response = await http.get(url, headers={"User-Agent": USER_AGENT})
-            if response.status_code == 403:
-                raise ProviderError("Rutor вернул ошибку 403 — вероятно, Cloudflare-проверка. Попробуйте другой адрес зеркала или Prowlarr.")
-            if response.status_code >= 400:
-                raise ProviderError(f"Rutor ответил ошибкой {response.status_code}")
-            html = response.text
-            if _is_cloudflare_challenge(html):
-                raise ProviderError("Rutor закрыт Cloudflare-проверкой. Укажите рабочее зеркало в настройках или используйте Prowlarr.")
-            return parse_rutor_html(html, self.base_url)
+            for category_id in category_ids:
+                url = f"{self.base_url}/search/0/{category_id}/000/0/{quote(query, safe='')}"
+                response = await http.get(url, headers={"User-Agent": USER_AGENT})
+                if response.status_code == 403:
+                    last_error = ProviderError("Rutor вернул ошибку 403 — вероятно, Cloudflare-проверка. Попробуйте другой адрес зеркала или Prowlarr.")
+                    break
+                if response.status_code >= 400:
+                    last_error = ProviderError(f"Rutor ответил ошибкой {response.status_code}")
+                    break
+                html = response.text
+                if _is_cloudflare_challenge(html):
+                    last_error = ProviderError("Rutor закрыт Cloudflare-проверкой. Укажите рабочее зеркало в настройках или используйте Prowlarr.")
+                    break
+                collected.extend(parse_rutor_html(html, self.base_url))
+            if not collected and last_error is not None:
+                raise last_error
+            return dedupe_releases(collected)
         except httpx.TimeoutException as exc:
             raise ProviderError("Rutor не ответил вовремя") from exc
         except httpx.HTTPError as exc:
@@ -492,12 +586,25 @@ class ProwlarrProvider:
         self.api_key = api_key
         self.timeout = timeout
 
-    async def search(self, query: str, client: httpx.AsyncClient | None = None) -> list[Release]:
+    async def search(
+        self,
+        query: str,
+        client: httpx.AsyncClient | None = None,
+        *,
+        media_type: str | None = None,
+        category: str | None = None,
+    ) -> list[Release]:
         query = query.strip()
         if not query:
             return []
+        del category  # Prowlarr categories are type-based only; country is filtered by title.
         url = f"{self.base_url}/api/v1/search"
-        params = {"query": query, "type": "search", "categories": "5000", "limit": "100"}
+        params = {
+            "query": query,
+            "type": "search",
+            "categories": prowlarr_categories(media_type),
+            "limit": "100",
+        }
         owns_client = client is None
         http = client or httpx.AsyncClient(timeout=self.timeout, follow_redirects=True)
         try:
@@ -572,11 +679,15 @@ class ProviderManager:
         queries: str | Iterable[str],
         *,
         timeout: float | None = None,
+        media_type: str | None = None,
+        category: str | None = None,
     ) -> SearchOutcome:
         if isinstance(queries, str):
             query_list = [queries]
         else:
             query_list = list(queries)
+        media_type = media_type if media_type in _MEDIA_TYPES else None
+        category = category if category in _CATEGORIES else None
         cleaned: list[str] = []
         seen_queries: set[str] = set()
         for q in query_list:
@@ -609,7 +720,19 @@ class ProviderManager:
             tasks = []
             for query in cleaned:
                 for name, provider in providers:
-                    tasks.append((name, self._run_provider(name, provider, query, client)))
+                    tasks.append(
+                        (
+                            name,
+                            self._run_provider(
+                                name,
+                                provider,
+                                query,
+                                client,
+                                media_type=media_type,
+                                category=category,
+                            ),
+                        )
+                    )
             results = await asyncio.gather(*(task for _, task in tasks), return_exceptions=True)
 
         collected: list[Release] = []
@@ -632,8 +755,23 @@ class ProviderManager:
         return outcome
 
     @staticmethod
-    async def _run_provider(name: str, provider: Any, query: str, client: httpx.AsyncClient) -> list[Release]:
+    async def _run_provider(
+        name: str,
+        provider: Any,
+        query: str,
+        client: httpx.AsyncClient,
+        *,
+        media_type: str | None = None,
+        category: str | None = None,
+    ) -> list[Release]:
+        scope: dict[str, Any] = {}
+        if media_type is not None:
+            scope["media_type"] = media_type
+        if category is not None:
+            scope["category"] = category
         try:
+            if scope:
+                return await provider.search(query, client=client, **scope)
             return await provider.search(query, client=client)
         except ProviderError:
             raise

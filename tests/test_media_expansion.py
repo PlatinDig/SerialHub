@@ -116,6 +116,61 @@ def test_tmdb_catalog_movies_and_foreign_series(client, app):
     ).json()
     assert releases["series"]["media_type"] == "movie"
     assert [item["title"] for item in releases["results"]] == ["Мастер и Маргарита (2024) WEB-DL 1080p"]
+    assert fake_providers.scopes[-1] == ("movie", "russian")
+
+
+def test_foreign_harry_potter_releases_use_foreign_category(client, app, fake_providers):
+    tmdb = app.state.fake_tmdb
+    tmdb.movies[510] = build_movie(
+        510,
+        "Гарри Поттер и философский камень",
+        original_language="en",
+        origin_country=("GB",),
+        year=2001,
+    )
+    tmdb.movies[510]["original_title"] = "Harry Potter and the Philosopher's Stone"
+    tmdb.series[610] = seed_foreign_series(
+        build_series(610, "Гарри Поттер"), "Гарри Поттер", language="en", country="GB"
+    )
+    tmdb.series[610]["original_title"] = "Harry Potter"
+
+    fake_providers.raw = True
+    movie_release = make_release(
+        601,
+        "Гарри Поттер и философский камень / Harry Potter and the Philosopher's Stone (2001) BDRemux 1080p",
+        seeders=20,
+    )
+    series_release = make_release(
+        602,
+        "Гарри Поттер / Harry Potter [01x01-02 из 08] (2026) WEB-DL 1080p",
+        seeders=15,
+    )
+
+    fake_providers.releases = [movie_release]
+    movie = client.get("/api/series/510/releases", params={"media_type": "movie"}).json()
+    assert movie["series"]["media_type"] == "movie"
+    assert [item["id"] for item in movie["results"]] == ["rutor:601"]
+    assert fake_providers.scopes[-1] == ("movie", "foreign")
+    assert set(fake_providers.calls[-1]) == {
+        "Гарри Поттер и философский камень",
+        "Harry Potter and the Philosopher's Stone",
+    }
+
+    fake_providers.releases = [series_release]
+    series = client.get("/api/series/610/releases", params={"media_type": "series"}).json()
+    assert [item["id"] for item in series["results"]] == ["rutor:602"]
+    assert fake_providers.scopes[-1] == ("series", "foreign")
+
+    # Direct torrent search can narrow the category explicitly and rejects invalid values.
+    data = client.get(
+        "/api/torrents/search",
+        params={"q": "Гарри Поттер", "media_type": "movie", "category": "foreign"},
+    ).json()
+    assert data["media_type"] == "movie"
+    assert data["category"] == "foreign"
+    assert fake_providers.scopes[-1] == ("movie", "foreign")
+    assert client.get("/api/torrents/search", params={"q": "Гарри Поттер", "media_type": "anime"}).status_code == 422
+    assert client.get("/api/torrents/search", params={"q": "Гарри Поттер", "category": "other"}).status_code == 422
 
 
 def test_kinopoisk_catalog_movies_and_foreign_titles(client, app):
@@ -239,6 +294,7 @@ def test_movie_auto_subscription_grabs_and_respects_quality(
     assert sub["seasons"] == []
     assert sub["movie_downloaded"] is True
     assert sub["downloads"][0]["episodes"] == []
+    assert fake_providers.scopes[-1] == ("movie", "foreign")
 
     # Duplicate subscription for the same movie is rejected.
     again = subscribe(client, title="Дюна", tmdb_id=501, media_type="movie")

@@ -27,7 +27,7 @@ def manual_payload(release, **extra):
 def test_health_status_and_static(client):
     r = client.get("/api/health")
     assert r.status_code == 200
-    assert r.json() == {"status": "ok", "app": "СериалХаб", "version": "1.6.0"}
+    assert r.json() == {"status": "ok", "app": "СериалХаб", "version": "1.6.1"}
     assert r.headers["x-content-type-options"] == "nosniff"
     assert r.headers["cache-control"] == "no-store"
 
@@ -391,6 +391,7 @@ def test_series_releases_filters_unrelated_titles(client, fake_providers):
     assert [item["id"] for item in data["results"]] == ["rutor:1", "rutor:2"]
     assert data["providers"]["rutor"]["count"] == 2
     assert fake_providers.calls == [["Мажор"]]
+    assert fake_providers.scopes == [("series", "russian")]
 
 
 def test_torrent_search_filters_and_warnings(client, fake_providers):

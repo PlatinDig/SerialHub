@@ -13,10 +13,10 @@ import {
   qualityBadge,
   safeHttpUrl,
   toast,
-} from "./core.js?v=1.6.0";
-import { emit, on, refreshStatus, refreshSubscriptions, state } from "./store.js?v=1.6.0";
-import { openSeriesDetail } from "./series.js?v=1.6.0";
-import { openSubscribeModal } from "./subscribe.js?v=1.6.0";
+} from "./core.js?v=1.6.1";
+import { emit, on, refreshStatus, refreshSubscriptions, state } from "./store.js?v=1.6.1";
+import { openSeriesDetail } from "./series.js?v=1.6.1";
+import { openSubscribeModal } from "./subscribe.js?v=1.6.1";
 
 const catalogState = {
   tab: "series",
@@ -66,6 +66,8 @@ function catalogSubtitle(mediaType) {
 
 const torrentState = {
   query: "",
+  mediaType: "",
+  category: "",
   season: "",
   quality: "",
   minSeeders: "",
@@ -610,6 +612,18 @@ function renderTorrents(root, cleanups) {
         <button class="btn btn-primary" type="submit">${icon("search")} Найти раздачи</button>
       </form>
       <div class="torrent-filters">
+        <span class="filter-label">Тип</span>
+        <select class="select" name="mediaType" aria-label="Тип">
+          <option value="">Все</option>
+          <option value="series" ${torrentState.mediaType === "series" ? "selected" : ""}>Сериалы</option>
+          <option value="movie" ${torrentState.mediaType === "movie" ? "selected" : ""}>Фильмы</option>
+        </select>
+        <span class="filter-label">Категория</span>
+        <select class="select" name="category" aria-label="Категория">
+          <option value="">Все</option>
+          <option value="russian" ${torrentState.category === "russian" ? "selected" : ""}>Российские</option>
+          <option value="foreign" ${torrentState.category === "foreign" ? "selected" : ""}>Иностранные</option>
+        </select>
         <span class="filter-label">Сезон</span>
         <select class="select" name="season" aria-label="Сезон">
           <option value="">Любой</option>
@@ -641,6 +655,8 @@ function renderTorrents(root, cleanups) {
 
   const form = root.querySelector("[data-torrent-form]");
   const results = root.querySelector("[data-torrent-results]");
+  const mediaTypeSel = root.querySelector('select[name="mediaType"]');
+  const categorySel = root.querySelector('select[name="category"]');
   const seasonSel = root.querySelector('select[name="season"]');
   const qualitySel = root.querySelector('select[name="quality"]');
   const seedersInput = root.querySelector('input[name="minSeeders"]');
@@ -683,6 +699,8 @@ function renderTorrents(root, cleanups) {
       const res = await api("/torrents/search", {
         query: {
           q: query,
+          media_type: torrentState.mediaType || undefined,
+          category: torrentState.category || undefined,
           season: torrentState.season || undefined,
           quality: torrentState.quality || undefined,
           min_seeders: torrentState.minSeeders === "" ? undefined : torrentState.minSeeders,
@@ -721,6 +739,20 @@ function renderTorrents(root, cleanups) {
     loadTorrents();
   });
 
+  mediaTypeSel.addEventListener("change", () => {
+    torrentState.mediaType = mediaTypeSel.value;
+    if (torrentState.query.trim()) {
+      torrentState.searched = true;
+      loadTorrents();
+    }
+  });
+  categorySel.addEventListener("change", () => {
+    torrentState.category = categorySel.value;
+    if (torrentState.query.trim()) {
+      torrentState.searched = true;
+      loadTorrents();
+    }
+  });
   seasonSel.addEventListener("change", () => {
     torrentState.season = seasonSel.value;
     if (torrentState.query.trim()) {
@@ -743,9 +775,13 @@ function renderTorrents(root, cleanups) {
     }
   });
   root.querySelector("[data-reset-filters]").addEventListener("click", () => {
+    mediaTypeSel.value = "";
+    categorySel.value = "";
     seasonSel.value = "";
     qualitySel.value = "";
     seedersInput.value = "";
+    torrentState.mediaType = "";
+    torrentState.category = "";
     torrentState.season = "";
     torrentState.quality = "";
     torrentState.minSeeders = "";
@@ -764,8 +800,14 @@ function renderTorrents(root, cleanups) {
     if (grabBtn) {
       const release = (torrentState.data?.results || []).find((r) => r.id === grabBtn.dataset.grabRelease);
       if (!release) return;
+      const manualMediaType = torrentState.mediaType === "movie" ? "movie" : "series";
       openSubscribeModal({
-        series: { title: torrentState.query.trim(), search_query: torrentState.query.trim() },
+        series: {
+          title: torrentState.query.trim(),
+          search_query: torrentState.query.trim(),
+          media_type: manualMediaType,
+        },
+        mediaType: manualMediaType,
         release,
         presetTitle: torrentState.query.trim(),
         presetQuery: torrentState.query.trim(),
@@ -794,7 +836,7 @@ function renderTorrentPlaceholder(results) {
     <div class="empty">
       <div class="empty-icon">${icon("magnet")}</div>
       <h3>Найдите раздачи сериала или фильма</h3>
-      <p>Введите название так, как оно пишется на трекерах. Поиск идёт по категории «Наши сериалы» на Rutor и по Prowlarr, если он настроен.</p>
+      <p>Введите название так, как оно пишется на трекерах. По умолчанию поиск идёт по всем категориям Rutor (российские и иностранные сериалы и фильмы) и по Prowlarr, если он настроен.</p>
       <div class="chip-row" style="justify-content:center">
         ${SUGGESTIONS.map((s) => `<button class="chip" type="button" data-suggestion="${esc(s)}">${icon("search")} ${esc(s)}</button>`).join("")}
       </div>
@@ -833,10 +875,12 @@ function renderTorrentsResults(container, { loading, data, error, query }) {
       : `<div class="empty">
           <div class="empty-icon">${icon("search")}</div>
           <h3>Подходящих раздач нет</h3>
-          <p>${filtersActive ? "Попробуйте снять фильтры по сезону, качеству или сидерам." : "Проверьте написание названия — на трекерах сериал или фильм может называться иначе. Например, без приставки или с латинским названием."}</p>
+          <p>${filtersActive ? "Попробуйте снять фильтры по типу, категории, сезону, качеству или сидерам." : "Проверьте написание названия — на трекерах сериал или фильм может называться иначе. Например, без приставки или с латинским названием."}</p>
         </div>`}`;
 }
 
 function catalogStateFilter() {
-  return Boolean(torrentState.season || torrentState.quality || torrentState.minSeeders);
+  return Boolean(
+    torrentState.mediaType || torrentState.category || torrentState.season || torrentState.quality || torrentState.minSeeders
+  );
 }

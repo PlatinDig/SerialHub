@@ -15,12 +15,15 @@ from app.providers import (
     dedupe_releases,
     extract_info_hash,
     format_size,
+    infer_media_scope,
     magnet_with_title,
     parse_prowlarr_results,
     parse_rutor_date,
     parse_rutor_html,
     parse_size_to_bytes,
+    prowlarr_categories,
     release_from_public,
+    rutor_category_ids,
 )
 from app.settings import SettingsService
 
@@ -342,8 +345,55 @@ async def test_rutor_provider_search_with_mock_transport():
     assert releases[0].url == "https://mirror.test/torrent/100"
     assert releases[0].download_url == "https://mirror.test/download/100"
     assert len(seen) == 1
-    assert str(seen[0].url).startswith("https://mirror.test/search/0/16/000/0/")
+    # Without filters Rutor searches all categories (not only «Наши сериалы»).
+    assert str(seen[0].url).startswith("https://mirror.test/search/0/0/000/0/")
     assert "User-Agent" in seen[0].headers
+
+
+def test_rutor_and_prowlarr_category_mapping():
+    assert rutor_category_ids("movie", "foreign") == (1,)
+    assert rutor_category_ids("series", "foreign") == (4,)
+    assert rutor_category_ids("movie", "russian") == (5,)
+    assert rutor_category_ids("series", "russian") == (16,)
+    assert rutor_category_ids("movie", "all") == (1, 5)
+    assert rutor_category_ids("series", "all") == (4, 16)
+    assert rutor_category_ids(None, None) == (0,)
+    assert prowlarr_categories("movie") == "2000"
+    assert prowlarr_categories("series") == "5000"
+    assert prowlarr_categories(None) == "2000,5000"
+    assert infer_media_scope({"media_type": "movie", "is_russian": False}) == ("movie", "foreign")
+    assert infer_media_scope({"media_type": "series", "original_language": "ru"}) == ("series", "russian")
+    assert infer_media_scope({"media_type": "movie"}) == ("movie", None)
+
+
+@pytest.mark.asyncio
+async def test_rutor_provider_scoped_categories_for_foreign_titles():
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(200, text=RUTOR_HTML)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = RutorProvider("https://mirror.test/")
+        await provider.search("Гарри Поттер", client=client, media_type="movie", category="foreign")
+        assert len(seen) == 1
+        assert "/search/0/1/000/0/" in seen[0]
+
+        seen.clear()
+        releases = await provider.search(
+            "Гарри Поттер", client=client, media_type="series", category="foreign"
+        )
+        assert [r.id for r in releases] == ["rutor:100", "rutor:200", "rutor:300", "rutor:400"]
+        assert len(seen) == 1
+        assert "/search/0/4/000/0/" in seen[0]
+
+        # Category «all» for a known media type checks both Russian and foreign sections.
+        seen.clear()
+        await provider.search("Мажор", client=client, media_type="movie", category="all")
+        assert len(seen) == 2
+        assert "/search/0/1/000/0/" in seen[0]
+        assert "/search/0/5/000/0/" in seen[1]
 
 
 @pytest.mark.asyncio
@@ -402,8 +452,21 @@ async def test_prowlarr_provider_search_with_mock_transport():
     assert releases[0].id == f"prowlarr:{HASH_A}"
     assert len(seen) == 1
     assert seen[0].headers["X-Api-Key"] == "secret-key"
-    assert dict(seen[0].url.params) == {"query": "Мажор", "type": "search", "categories": "5000", "limit": "100"}
+    assert dict(seen[0].url.params) == {
+        "query": "Мажор",
+        "type": "search",
+        "categories": "2000,5000",
+        "limit": "100",
+    }
     assert seen[0].url.path == "/api/v1/search"
+
+    seen.clear()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = ProwlarrProvider("https://prowlarr.test/", "secret-key")
+        await provider.search("Дюна", client=client, media_type="movie", category="foreign")
+        assert dict(seen[0].url.params)["categories"] == "2000"
+        await provider.search("Мажор", client=client, media_type="series", category="russian")
+        assert dict(seen[1].url.params)["categories"] == "5000"
 
 
 @pytest.mark.asyncio
@@ -490,6 +553,35 @@ async def test_provider_manager_aggregates_dedupes_and_sorts(monkeypatch: pytest
     assert len(public["results"]) == 2
     assert public["results"][0]["quality_label"] == "1080p"
     assert public["results"][0]["id"] == "rutor:3"
+
+
+@pytest.mark.asyncio
+async def test_provider_manager_passes_media_scope_to_providers(monkeypatch: pytest.MonkeyPatch):
+    calls: list[tuple[str, str, str | None, str | None]] = []
+
+    async def fake_rutor(self, query, client=None, *, media_type=None, category=None):
+        del self, client
+        calls.append(("rutor", query, media_type, category))
+        return [_release(20, "Гарри Поттер (2001) WEB-DL 1080p")]
+
+    async def fake_prowlarr(self, query, client=None, *, media_type=None, category=None):
+        del self, client
+        calls.append(("prowlarr", query, media_type, category))
+        return []
+
+    monkeypatch.setattr(RutorProvider, "search", fake_rutor)
+    monkeypatch.setattr(ProwlarrProvider, "search", fake_prowlarr)
+    manager = ProviderManager(_FakeSettings(prowlarr_url="https://p.test", prowlarr_api_key="key"))
+    outcome = await manager.search(
+        ["Гарри Поттер", "Harry Potter"], media_type="movie", category="foreign"
+    )
+    assert len(outcome.releases) == 1
+    assert calls == [
+        ("rutor", "Гарри Поттер", "movie", "foreign"),
+        ("prowlarr", "Гарри Поттер", "movie", "foreign"),
+        ("rutor", "Harry Potter", "movie", "foreign"),
+        ("prowlarr", "Harry Potter", "movie", "foreign"),
+    ]
 
 
 @pytest.mark.asyncio

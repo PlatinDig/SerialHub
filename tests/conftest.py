@@ -183,6 +183,7 @@ class FakeProviders:
         self.mode = "ok"  # ok | raise | unavailable
         self.raw = False  # when True, mimic a tracker returning every indexed release
         self.calls: list[list[str]] = []
+        self.scopes: list[tuple[str | None, str | None]] = []
 
     def sync_search(self, queries: str | list[str]) -> list[Release]:
         names = [queries] if isinstance(queries, str) else list(queries)
@@ -192,9 +193,18 @@ class FakeProviders:
             selected = [r for r in self.releases if release_matches(r.title, names)]
         return sorted(dedupe_releases(selected), key=lambda r: r.score, reverse=True)
 
-    async def search(self, queries: str | list[str], *, timeout: float | None = None) -> SearchOutcome:
+    async def search(
+        self,
+        queries: str | list[str],
+        *,
+        timeout: float | None = None,
+        media_type: str | None = None,
+        category: str | None = None,
+    ) -> SearchOutcome:
+        del timeout
         names = [queries] if isinstance(queries, str) else list(queries)
         self.calls.append(names)
+        self.scopes.append((media_type, category))
         if self.mode == "raise":
             raise RuntimeError("boom")
         if self.mode == "unavailable":
@@ -950,10 +960,12 @@ def app(
             raise JellyfinError(fake_jellyfin.image_error)
         return fake_jellyfin.image_payload
 
-    async def fake_rutor_search(self, query: str, client=None):
+    async def fake_rutor_search(self, query: str, client=None, **kwargs):
+        del client, kwargs
         return fake_providers.sync_search(query)
 
-    async def fake_prowlarr_search(self, query: str, client=None):
+    async def fake_prowlarr_search(self, query: str, client=None, **kwargs):
+        del client, kwargs
         return fake_providers.sync_search(query)
 
     monkeypatch.setattr(QBittorrentClient, "from_settings", classmethod(fake_from_settings))

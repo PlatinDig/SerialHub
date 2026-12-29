@@ -11,7 +11,7 @@ from typing import Any
 
 from .config import QUALITY_VALUES
 from .db import Database, utcnow
-from .providers import ProviderManager, Release, format_size, magnet_with_title
+from .providers import ProviderManager, Release, format_size, infer_media_scope, magnet_with_title
 from .qbittorrent import QBittorrentClient, QBittorrentError, TorrentExistsError
 from .release_parser import (
     add_coverage,
@@ -1388,15 +1388,23 @@ class MonitorService:
                 self.db.update_subscription(sub_id, {"metadata": meta})
                 sub["metadata"] = meta
 
-        # 2. Search indexers.
+        # 2. Search indexers in the matching Rutor/Prowlarr category:
+        #    foreign movies/series must not be looked up only in «Наши сериалы».
         queries: list[str] = []
         for value in (sub.get("search_query"), title):
             value = (value or "").strip()
             if value and value.lower() not in {q.lower() for q in queries}:
                 queries.append(value)
+        metadata = sub.get("metadata") or {}
+        media_type = sub.get("media_type") or "series"
+        scope_media_type, scope_category = infer_media_scope(metadata, media_type)
 
         try:
-            outcome = await self.providers.search(queries)
+            outcome = await self.providers.search(
+                queries,
+                media_type=scope_media_type,
+                category=scope_category,
+            )
         except Exception as exc:  # defensive: provider manager is designed not to raise
             logger.exception("Provider search crashed for %s", title)
             message = f"Поиск раздач завершился ошибкой ({exc.__class__.__name__})"
@@ -1414,8 +1422,6 @@ class MonitorService:
             }
 
         names = [name for name in (sub.get("search_query"), title, sub.get("original_title")) if name]
-        metadata = sub.get("metadata") or {}
-        media_type = sub.get("media_type") or "series"
         is_movie = media_type == "movie"
         movie_covered = is_movie and bool(metadata.get("movie_downloaded"))
         wanted_seasons = set(sub.get("seasons") or [])

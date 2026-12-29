@@ -37,6 +37,7 @@ from .providers import (
     RutorProvider,
     SearchOutcome,
     format_size,
+    infer_media_scope,
     release_from_public,
 )
 from .qbittorrent import QBittorrentClient, QBittorrentError
@@ -222,6 +223,9 @@ def serialize_subscription(
 
 def series_metadata(details: dict[str, Any]) -> dict[str, Any]:
     metadata = dict(details.get("metadata") or {})
+    detected_media, detected_category = infer_media_scope(
+        details, details.get("media_type") or "series"
+    )
     metadata.update(
         {
             "next_episode_to_air": details.get("next_episode_to_air"),
@@ -234,7 +238,14 @@ def series_metadata(details: dict[str, Any]) -> dict[str, Any]:
             "first_air_date": details.get("first_air_date"),
             "release_date": details.get("release_date") or details.get("first_air_date"),
             "runtime": details.get("runtime"),
-            "media_type": details.get("media_type") or "series",
+            "media_type": details.get("media_type") or detected_media or "series",
+            "original_language": details.get("original_language"),
+            "origin_country": details.get("origin_country") or [],
+            "is_russian": True
+            if detected_category == "russian"
+            else False
+            if detected_category == "foreign"
+            else None,
             "backdrop_path": details.get("backdrop_path"),
             "vote_average": details.get("vote_average"),
             "seasons": compact_seasons(details),
@@ -852,7 +863,13 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
         for name in names:
             if name.lower() not in {q.lower() for q in queries}:
                 queries.append(name)
-        outcome = await providers.search(queries)
+        detail_media_type = details.get("media_type") or media_type
+        scope_media_type, scope_category = infer_media_scope(details, detail_media_type)
+        outcome = await providers.search(
+            queries,
+            media_type=scope_media_type,
+            category=scope_category,
+        )
         relevant = [r for r in outcome.releases if release_matches(r.title, names)]
         relevant_keys = {(r.id, r.info_hash) for r in relevant}
         filtered = _apply_outcome_filters(outcome, season=None, quality=None, min_seeders=0)
@@ -865,7 +882,7 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
             "title": details.get("title"),
         }
         series_block["kinopoisk_id" if key == "kinopoisk" else "tmdb_id"] = series_id
-        if details.get("media_type") == "movie" or media_type == "movie":
+        if detail_media_type == "movie" or media_type == "movie" or scope_media_type == "movie":
             series_block["media_type"] = "movie"
         return {
             "series": series_block,
@@ -883,14 +900,36 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
         season: int | None = Query(default=None, ge=0, le=100),
         quality: str | None = Query(default=None),
         min_seeders: int = Query(default=0, ge=0, le=10000),
+        media_type: str | None = Query(default=None),
+        category: str | None = Query(default=None),
     ) -> dict[str, Any]:
         _rate_limit(request, "torrents-search", 30, 60.0)
         query = q.strip()
         if not query:
             raise HTTPException(status_code=422, detail="Пустой поисковый запрос")
-        outcome = await providers.search(query)
+        if media_type is not None and media_type not in MEDIA_TYPES:
+            raise HTTPException(
+                status_code=422,
+                detail="Недопустимый тип медиа. Допустимо: series или movie.",
+            )
+        if category is not None and category not in CATEGORIES:
+            raise HTTPException(
+                status_code=422,
+                detail="Недопустимая категория. Допустимо: russian, foreign или all.",
+            )
+        search_kwargs: dict[str, Any] = {}
+        if media_type is not None:
+            search_kwargs["media_type"] = media_type
+        if category is not None:
+            search_kwargs["category"] = category
+        outcome = await providers.search(query, **search_kwargs) if search_kwargs else await providers.search(query)
         filtered = _apply_outcome_filters(outcome, season=season, quality=quality, min_seeders=min_seeders)
-        return {"query": query, **filtered.to_public()}
+        return {
+            "query": query,
+            "media_type": media_type,
+            "category": category,
+            **filtered.to_public(),
+        }
 
     # ------------------------------------------------------------------
     # Subscriptions & downloads

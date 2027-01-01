@@ -1,6 +1,6 @@
 services:
   serialhub:
-    image: platondig/serialhub:1.6.3
+    image: platondig/serialhub:1.6.4
     build: .
     container_name: serialhub
     restart: unless-stopped
@@ -61,6 +61,11 @@ services:
       METADATA_PROVIDER: "${METADATA_PROVIDER:-tmdb}"
       RUTOR_BASE_URL: "${RUTOR_BASE_URL:-https://rutor.info}"
       RUTOR_MIRRORS: "${RUTOR_MIRRORS:-https://rutor.info, https://rutor.is}"
+      RUTRACKER_BASE_URL: "${RUTRACKER_BASE_URL:-https://rutracker.org}"
+      RUTRACKER_MIRRORS: "${RUTRACKER_MIRRORS:-https://rutracker.org, https://rutracker.net}"
+      RUTRACKER_USERNAME: "${RUTRACKER_USERNAME:-}"
+      RUTRACKER_PASSWORD: "${RUTRACKER_PASSWORD:-}"
+      RUTRACKER_COOKIE: "${RUTRACKER_COOKIE:-}"
       PROWLARR_URL: "${PROWLARR_URL:-}"
       PROWLARR_API_KEY: "${PROWLARR_API_KEY:-}"
       # Jellyfin: автоматически проставляет название, постер, год и описание.

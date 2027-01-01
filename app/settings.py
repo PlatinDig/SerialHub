@@ -15,15 +15,24 @@ from .config import (
 from .db import Database
 from .security import validate_http_url
 
-URL_FIELDS = ("qbittorrent_url", "rutor_base_url", "prowlarr_url", "kinopoisk_base_url", "jellyfin_url")
-MAX_RUTOR_MIRRORS = 10
+URL_FIELDS = (
+    "qbittorrent_url",
+    "rutor_base_url",
+    "rutracker_base_url",
+    "prowlarr_url",
+    "kinopoisk_base_url",
+    "jellyfin_url",
+)
+MIRROR_FIELDS = ("rutor_mirrors", "rutracker_mirrors")
+MAX_MIRRORS = 10
+MAX_RUTOR_MIRRORS = MAX_MIRRORS
 
 
 class SettingsError(ValueError):
     pass
 
 
-def normalize_mirror_list(value: Any, *, max_items: int = MAX_RUTOR_MIRRORS) -> str:
+def normalize_mirror_list(value: Any, *, max_items: int = MAX_MIRRORS) -> str:
     """Validate every mirror URL and return a normalized comma-separated list."""
     items = parse_url_list(value)
     validated: list[str] = []
@@ -89,6 +98,8 @@ class SettingsService:
         public["kinopoisk_api_key_set"] = bool(eff.get("kinopoisk_api_key"))
         public["prowlarr_api_key_set"] = bool(eff.get("prowlarr_api_key"))
         public["jellyfin_api_key_set"] = bool(eff.get("jellyfin_api_key"))
+        public["rutracker_password_set"] = bool(eff.get("rutracker_password"))
+        public["rutracker_cookie_set"] = bool(eff.get("rutracker_cookie"))
         return public
 
     def update(self, patch: dict[str, Any], clear_fields: list[str] | None = None) -> dict[str, Any]:
@@ -123,7 +134,7 @@ class SettingsService:
                     raise SettingsError(f"Неизвестный сервис API Кинопоиска: {variant}")
                 clean[key] = variant
                 continue
-            if key == "rutor_mirrors":
+            if key in MIRROR_FIELDS:
                 try:
                     clean[key] = normalize_mirror_list(value)
                 except ValueError as exc:

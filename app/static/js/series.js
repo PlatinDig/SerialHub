@@ -15,9 +15,9 @@ import {
   qualityBadge,
   safeHttpUrl,
   toast,
-} from "./core.js?v=1.6.3";
-import { emit, refreshSubscriptions, state } from "./store.js?v=1.6.3";
-import { openSubscribeModal } from "./subscribe.js?v=1.6.3";
+} from "./core.js?v=1.6.4";
+import { emit, refreshSubscriptions, state } from "./store.js?v=1.6.4";
+import { openSubscribeModal } from "./subscribe.js?v=1.6.4";
 
 function localToday() {
   const d = new Date();
@@ -293,7 +293,7 @@ export function openSeriesDetail(seriesId, source = "tmdb", mediaType = "series"
         const warnings = data?.warnings || [];
 
         if (meta) {
-          const parts = Object.entries(data?.providers || {}).map(([name, info]) => `${name === "rutor" ? "Rutor" : name === "prowlarr" ? "Prowlarr" : name}: ${info.ok ? info.count : "ошибка"}`);
+          const parts = Object.entries(data?.providers || {}).map(([name, info]) => `${name === "rutor" ? "Rutor" : name === "rutracker" ? "RuTracker" : name === "prowlarr" ? "Prowlarr" : name}: ${info.ok ? info.count : "ошибка"}`);
           meta.textContent = releases.length ? `Подходящих раздач: ${releases.length}${parts.length ? ` · ${parts.join(" · ")}` : ""}` : "";
         }
 
@@ -307,7 +307,7 @@ export function openSeriesDetail(seriesId, source = "tmdb", mediaType = "series"
             <div class="empty" style="padding:30px 20px">
               <div class="empty-icon">${icon("search")}</div>
               <h3>Раздачи не найдены</h3>
-              <p>На Rutor не нашлось подходящих раздач по названию ${noun}. Попробуйте поиск по раздачам вручную — возможно, ${noun} записан там иначе.</p>
+              <p>В настроенных источниках не нашлось подходящих раздач по названию ${noun}. Попробуйте поиск по раздачам вручную — возможно, ${noun} записан там иначе.</p>
               <button class="btn btn-soft btn-sm" type="button" data-goto-torrents>${icon("magnet")} Искать в раздачах</button>
             </div>`;
         } else {

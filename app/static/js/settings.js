@@ -1,7 +1,7 @@
 /* СериалХаб — экран «Настройки» */
 
-import { api, esc, icon, setLoading, toast } from "./core.js?v=1.6.3";
-import { on, refreshSettings, refreshStatus, state, updateChrome } from "./store.js?v=1.6.3";
+import { api, esc, icon, setLoading, toast } from "./core.js?v=1.6.4";
+import { on, refreshSettings, refreshStatus, state, updateChrome } from "./store.js?v=1.6.4";
 
 export function registerSettings(register) {
   register("settings", {
@@ -11,7 +11,16 @@ export function registerSettings(register) {
   });
 }
 
-const SECRET_FIELDS = ["qbittorrent_password", "qbittorrent_api_key", "tmdb_api_key", "kinopoisk_api_key", "prowlarr_api_key", "jellyfin_api_key"];
+const SECRET_FIELDS = [
+  "qbittorrent_password",
+  "qbittorrent_api_key",
+  "tmdb_api_key",
+  "kinopoisk_api_key",
+  "prowlarr_api_key",
+  "jellyfin_api_key",
+  "rutracker_password",
+  "rutracker_cookie",
+];
 const SECRET_PLACEHOLDERS = {
   qbittorrent_password: "Пароль WebUI qBittorrent",
   qbittorrent_api_key: "API-ключ из qBittorrent 5.2+",
@@ -19,12 +28,15 @@ const SECRET_PLACEHOLDERS = {
   kinopoisk_api_key: "Токен poiskkino.dev или kinopoiskapiunofficial.tech",
   prowlarr_api_key: "API-ключ Prowlarr",
   jellyfin_api_key: "API-ключ из Jellyfin (Dashboard → API Keys)",
+  rutracker_password: "Пароль аккаунта RuTracker",
+  rutracker_cookie: "Cookie из браузера (bb_session, cf_clearance)",
 };
 const TEST_SERVICES = [
   { key: "qbittorrent", label: "Проверить qBittorrent" },
   { key: "tmdb", label: "Проверить TMDB" },
   { key: "kinopoisk", label: "Проверить Кинопоиск" },
   { key: "rutor", label: "Проверить Rutor" },
+  { key: "rutracker", label: "Проверить RuTracker" },
   { key: "prowlarr", label: "Проверить Prowlarr" },
   { key: "jellyfin", label: "Проверить Jellyfin" },
 ];
@@ -95,6 +107,7 @@ function asideHtml(status) {
   const kinopoisk = status?.kinopoisk || {};
   const meta = status?.metadata || {};
   const prowlarr = status?.prowlarr || {};
+  const rutracker = status?.rutracker || {};
   const jellyfin = status?.jellyfin || {};
   const monitor = status?.monitor || {};
   const tmdbActive = meta.provider === "tmdb" && tmdb.configured;
@@ -115,6 +128,7 @@ function asideHtml(status) {
         <div class="aside-status-row"><span>TMDB</span><strong>${badge(Boolean(tmdb.configured), tmdbActive ? "основной" : "ключ задан", "нет ключа")}</strong></div>
         <div class="aside-status-row"><span>Кинопоиск</span><strong>${badge(Boolean(kinopoisk.configured), kinopoiskActive ? "основной" : "ключ задан", "нет ключа")}</strong></div>
         <div class="aside-status-row"><span>Rutor</span><strong>${badge(true, "встроен", "")}</strong></div>
+        <div class="aside-status-row"><span>RuTracker</span><strong>${rutracker.configured ? badge(true, "подключён", "") : `<span class="badge">не настроен</span>`}</strong></div>
         <div class="aside-status-row"><span>Prowlarr</span><strong>${prowlarr.configured ? badge(true, "подключён", "") : `<span class="badge">не настроен</span>`}</strong></div>
         <div class="aside-status-row"><span>Jellyfin</span><strong>${jellyfin.configured ? badge(true, "подключён", "") : `<span class="badge">не настроен</span>`}</strong></div>
         <div class="aside-status-row"><span>Автопроверки</span><strong>${badge(Boolean(monitor.enabled), `каждые ${Number(monitor.interval_minutes || 30)} мин`, "выключены")}</strong></div>
@@ -134,7 +148,8 @@ function asideHtml(status) {
         <div class="aside-tip"><strong>Jellyfin.</strong> В медиатеки «Сериалы» и «Фильмы» добавляйте ту же папку, что указана в «Папке сохранения» (или папку загрузок qBittorrent по умолчанию). Каждая раздача ложится туда отдельной папкой с названием сериала или фильма — не выбирайте промежуточную папку вроде «Сериалы» внутри библиотеки, иначе Jellyfin покажет её как сериал. Если указать адрес и API-ключ Jellyfin, СериалХаб после завершения загрузки сам обновит библиотеку и проставит сериалу или фильму название, постер, год, описание и жанры.</div>
         <div class="aside-tip"><strong>TMDB.</strong> Бесплатный ключ выдаётся в личном кабинете <a class="link" href="https://www.themoviedb.org/settings/api" target="_blank" rel="noopener noreferrer">themoviedb.org → API</a>. Подойдёт ключ v3 или токен v4.</div>
         <div class="aside-tip"><strong>Кинопоиск.</strong> Альтернативный источник метаданных. Поддерживаются два сервиса: <a class="link" href="https://dashboard.poiskkino.dev" target="_blank" rel="noopener noreferrer">Kinopoisk Dev</a> (<code>api.poiskkino.dev</code>) и <a class="link" href="https://kinopoiskapiunofficial.tech" target="_blank" rel="noopener noreferrer">Kinopoisk API Unofficial</a> (<code>kinopoiskapiunofficial.tech</code>). Выберите сервис и вставьте токен от него.</div>
-        <div class="aside-tip"><strong>Prowlarr.</strong> Необязателен: если он у вас есть, СериалХаб будет искать раздачи и через него, объединяя результаты с Rutor.</div>
+        <div class="aside-tip"><strong>RuTracker.</strong> Необязательный встроенный источник: нужен аккаунт RuTracker (логин и пароль) или Cookie из браузера, если сайт закрыт Cloudflare-проверкой. Magnet-ссылки СериалХаб получает со страницы темы на сервере перед добавлением в qBittorrent.</div>
+        <div class="aside-tip"><strong>Prowlarr.</strong> Необязателен: если он у вас есть, СериалХаб будет искать раздачи и через него, объединяя результаты с Rutor и RuTracker.</div>
       </div>
     </section>`;
 }
@@ -158,6 +173,8 @@ async function renderSettings(root) {
   const kinopoiskSet = Boolean(values.kinopoisk_api_key_set);
   const prowlarrSet = Boolean(values.prowlarr_api_key_set);
   const jellyfinSet = Boolean(values.jellyfin_api_key_set);
+  const rutrackerPasswordSet = Boolean(values.rutracker_password_set);
+  const rutrackerCookieSet = Boolean(values.rutracker_cookie_set);
 
   root.innerHTML = `
     <div class="page-head">
@@ -256,17 +273,23 @@ async function renderSettings(root) {
             <div class="settings-section-icon" style="background:var(--green-soft);color:var(--green)">${icon("magnet")}</div>
             <div>
               <h2>Источники раздач</h2>
-              <p>Rutor встроен и работает сразу. Prowlarr можно подключить как дополнительный источник.</p>
+              <p>Rutor встроен и работает сразу. RuTracker и Prowlarr можно подключить как дополнительные источники.</p>
             </div>
           </div>
           <div class="form-grid">
             ${textField({ name: "rutor_base_url", label: "Основной адрес Rutor", value: values.rutor_base_url, placeholder: "https://rutor.info", span: true, hint: "Поиск идёт по всем разделам Rutor (сериалы и фильмы). Если адрес недоступен, СериалХаб автоматически попробует зеркала из списка ниже." })}
             ${textField({ name: "rutor_mirrors", label: "Зеркала Rutor", value: values.rutor_mirrors, placeholder: "https://rutor.info, https://rutor.is", span: true, hint: "Дополнительные адреса через запятую (в переменной окружения можно и с новой строки). Используются по очереди, если основной адрес не отвечает, возвращает ошибку или закрыт Cloudflare-проверкой. Рабочее зеркало запоминается до перезапуска." })}
+            ${textField({ name: "rutracker_base_url", label: "Основной адрес RuTracker", value: values.rutracker_base_url, placeholder: "https://rutracker.org", span: true, hint: "Поиск идёт по разделам кино, сериалов, мультфильмов и аниме RuTracker. Если адрес недоступен, СериалХаб автоматически попробует зеркала из списка ниже." })}
+            ${textField({ name: "rutracker_mirrors", label: "Зеркала RuTracker", value: values.rutracker_mirrors, placeholder: "https://rutracker.org, https://rutracker.net", span: true, hint: "Дополнительные адреса через запятую. Используются по очереди, если основной адрес не отвечает или закрыт Cloudflare-проверкой." })}
+            ${textField({ name: "rutracker_username", label: "Логин RuTracker", value: values.rutracker_username, placeholder: "Ваш логин на форуме", hint: "Необязательно, если указан Cookie. Поиск RuTracker доступен только после входа." })}
+            ${textField({ name: "rutracker_password", label: "Пароль RuTracker", secret: true, clearable: true, secretSet: rutrackerPasswordSet, placeholder: SECRET_PLACEHOLDERS.rutracker_password, hint: "Пароль от аккаунта RuTracker. Хранится локально и не показывается после сохранения." })}
+            ${textField({ name: "rutracker_cookie", label: "Cookie RuTracker", secret: true, clearable: true, secretSet: rutrackerCookieSet, placeholder: SECRET_PLACEHOLDERS.rutracker_cookie, span: true, hint: "Альтернатива логину и паролю, помогает обойти Cloudflare-проверку. Скопируйте заголовок Cookie из браузера после входа на rutracker.org (нужны как минимум <code>bb_session</code> и <code>cf_clearance</code>). Сессия используется только на сервере СериалХаб." })}
             ${textField({ name: "prowlarr_url", label: "Адрес Prowlarr", value: values.prowlarr_url, placeholder: "http://localhost:9696", hint: "Необязательно. Например, http://host.docker.internal:9696 из Docker." })}
             ${textField({ name: "prowlarr_api_key", label: "API-ключ Prowlarr", secret: true, clearable: true, secretSet: prowlarrSet, placeholder: SECRET_PLACEHOLDERS.prowlarr_api_key, hint: "Находится в Prowlarr: Settings → General → API Key." })}
           </div>
           <div style="margin-top:18px;display:flex;gap:14px;flex-wrap:wrap">
             ${testRow("rutor", "Проверить Rutor")}
+            ${testRow("rutracker", "Проверить RuTracker")}
             ${testRow("prowlarr", "Проверить Prowlarr")}
           </div>
         </section>
@@ -466,15 +489,16 @@ async function renderSettings(root) {
   const validate = () => {
     const data = collect();
     for (const [name, value] of Object.entries(data)) {
-      if (typeof value === "string" && value === "" && ["qbittorrent_url", "rutor_base_url"].includes(name)) {
-        return { field: name, message: name === "qbittorrent_url" ? "Укажите адрес WebUI qBittorrent" : "Укажите адрес Rutor" };
+      if (typeof value === "string" && value === "" && ["qbittorrent_url", "rutor_base_url", "rutracker_base_url"].includes(name)) {
+        const labels = { qbittorrent_url: "Укажите адрес WebUI qBittorrent", rutor_base_url: "Укажите адрес Rutor", rutracker_base_url: "Укажите адрес RuTracker" };
+        return { field: name, message: labels[name] };
       }
-      if (typeof value === "string" && value !== "" && ["qbittorrent_url", "rutor_base_url", "prowlarr_url", "kinopoisk_base_url", "jellyfin_url"].includes(name)) {
+      if (typeof value === "string" && value !== "" && ["qbittorrent_url", "rutor_base_url", "rutracker_base_url", "prowlarr_url", "kinopoisk_base_url", "jellyfin_url"].includes(name)) {
         if (!/^https?:\/\/[^\s/]+/i.test(value)) {
           return { field: name, message: "Адрес должен начинаться с http:// или https:// и содержать домен" };
         }
       }
-      if (name === "rutor_mirrors" && typeof value === "string" && value.trim() !== "") {
+      if (name.endsWith("_mirrors") && typeof value === "string" && value.trim() !== "") {
         const mirrors = value.split(/[\s,;]+/).map((part) => part.trim()).filter(Boolean);
         if (mirrors.length > 10) {
           return { field: name, message: "Можно указать не более 10 зеркал" };
@@ -544,11 +568,7 @@ async function renderSettings(root) {
     const data = collect();
     const body = {};
     for (const [name, value] of Object.entries(data)) {
-      if (name.startsWith("qbittorrent_") && name.endsWith("_set")) continue;
-      if (name.startsWith("tmdb_api_key_")) continue;
-      if (name.startsWith("kinopoisk_api_key_")) continue;
-      if (name.startsWith("prowlarr_api_key_")) continue;
-      if (name.startsWith("jellyfin_api_key_")) continue;
+      if (name.endsWith("_set")) continue;
       body[name] = value;
     }
     for (const name of SECRET_FIELDS) {
@@ -574,7 +594,7 @@ async function renderSettings(root) {
           if (toggle) toggle.innerHTML = icon("eye");
         }
       }
-      for (const name of ["qbittorrent_url", "rutor_base_url", "rutor_mirrors", "prowlarr_url", "kinopoisk_base_url", "kinopoisk_api", "jellyfin_url", "metadata_provider", "monitor_interval_minutes", "min_seeders_default"]) {
+      for (const name of ["qbittorrent_url", "rutor_base_url", "rutor_mirrors", "rutracker_base_url", "rutracker_mirrors", "rutracker_username", "prowlarr_url", "kinopoisk_base_url", "kinopoisk_api", "jellyfin_url", "metadata_provider", "monitor_interval_minutes", "min_seeders_default"]) {
         const el = inputOf(name);
         if (el) el.value = values[name] ?? "";
       }
@@ -618,6 +638,14 @@ async function renderSettings(root) {
     } else if (service === "rutor") {
       overrides.rutor_base_url = data.rutor_base_url;
       overrides.rutor_mirrors = data.rutor_mirrors;
+    } else if (service === "rutracker") {
+      overrides.rutracker_base_url = data.rutracker_base_url;
+      overrides.rutracker_mirrors = data.rutracker_mirrors;
+      overrides.rutracker_username = data.rutracker_username;
+      const password = inputOf("rutracker_password")?.value.trim();
+      if (password) overrides.rutracker_password = password;
+      const cookie = inputOf("rutracker_cookie")?.value.trim();
+      if (cookie) overrides.rutracker_cookie = cookie;
     } else if (service === "prowlarr") {
       overrides.prowlarr_url = data.prowlarr_url;
       const key = inputOf("prowlarr_api_key")?.value.trim();

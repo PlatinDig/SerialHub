@@ -12,8 +12,10 @@ from typing import Any
 from .config import QUALITY_VALUES
 from .db import Database, utcnow
 from .providers import (
+    ProviderError,
     ProviderManager,
     Release,
+    extract_info_hash,
     format_size,
     infer_media_scope,
     is_animation_metadata,
@@ -1054,6 +1056,22 @@ class MonitorService:
         existing = self.db.find_download_by_release(release.id, info_hash)
         if existing is not None:
             raise AlreadyDownloadedError("Эта раздача уже была добавлена ранее")
+
+        if release.source == "rutracker" and not release.magnet:
+            # RuTracker's .torrent downloads require the tracker session, which
+            # qBittorrent does not have. Resolve the magnet from the topic page
+            # server-side using the configured credentials/cookies.
+            try:
+                resolved_magnet = await self.providers.resolve_magnet(release)
+            except ProviderError as exc:
+                self.db.add_event(
+                    "error",
+                    f"Не удалось получить magnet RuTracker для «{release.title}»: {exc}",
+                    sub_id,
+                )
+                raise GrabError(f"RuTracker: {exc}") from exc
+            release.magnet = magnet_with_title(resolved_magnet, release.title) or resolved_magnet
+            release.info_hash = extract_info_hash(release.magnet) or release.info_hash
 
         fetch_url = release.fetch_url
         if not fetch_url:

@@ -35,6 +35,7 @@ from .providers import (
     ProviderError,
     ProviderManager,
     Release,
+    RuTrackerProvider,
     RutorProvider,
     SearchOutcome,
     format_size,
@@ -498,6 +499,17 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
                 "base_url": eff.get("rutor_base_url"),
                 "mirrors": parse_url_list(eff.get("rutor_mirrors")),
             },
+            "rutracker": {
+                "configured": bool(
+                    str(eff.get("rutracker_cookie") or "").strip()
+                    or (
+                        str(eff.get("rutracker_username") or "").strip()
+                        and str(eff.get("rutracker_password") or "")
+                    )
+                ),
+                "base_url": eff.get("rutracker_base_url"),
+                "mirrors": parse_url_list(eff.get("rutracker_mirrors")),
+            },
             "prowlarr": {
                 "configured": bool(eff.get("prowlarr_url") and eff.get("prowlarr_api_key")),
             },
@@ -541,10 +553,24 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
         "tmdb": {"tmdb_api_key"},
         "kinopoisk": {"kinopoisk_api_key", "kinopoisk_base_url", "kinopoisk_api"},
         "rutor": {"rutor_base_url", "rutor_mirrors"},
+        "rutracker": {
+            "rutracker_base_url",
+            "rutracker_mirrors",
+            "rutracker_username",
+            "rutracker_password",
+            "rutracker_cookie",
+        },
         "prowlarr": {"prowlarr_url", "prowlarr_api_key"},
         "jellyfin": {"jellyfin_url", "jellyfin_api_key"},
     }
-    TEST_OVERRIDE_URLS = {"qbittorrent_url", "kinopoisk_base_url", "rutor_base_url", "prowlarr_url", "jellyfin_url"}
+    TEST_OVERRIDE_URLS = {
+        "qbittorrent_url",
+        "kinopoisk_base_url",
+        "rutor_base_url",
+        "rutracker_base_url",
+        "prowlarr_url",
+        "jellyfin_url",
+    }
 
     def _clean_test_overrides(service: str, raw: dict[str, Any]) -> dict[str, Any]:
         allowed = TEST_OVERRIDE_FIELDS.get(service, set())
@@ -564,7 +590,7 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
             text = value.strip()
             if len(text) > 4096:
                 raise HTTPException(status_code=422, detail=f"Слишком длинное значение параметра «{key}»")
-            if key == "rutor_mirrors":
+            if key in {"rutor_mirrors", "rutracker_mirrors"}:
                 try:
                     text = normalize_mirror_list(text)
                 except ValueError as exc:
@@ -661,6 +687,53 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
                 return {"ok": False, "message": str(exc)}
             except Exception as exc:
                 return {"ok": False, "message": f"Не удалось проверить Rutor: {exc}"}
+
+        if body.service == "rutracker":
+            cfg = settings.effective()
+            base = str(overrides.get("rutracker_base_url") or "").strip() or str(
+                cfg.get("rutracker_base_url") or ""
+            )
+            mirrors = (
+                overrides["rutracker_mirrors"]
+                if "rutracker_mirrors" in overrides
+                else str(cfg.get("rutracker_mirrors") or "")
+            )
+            username = (
+                str(overrides["rutracker_username"]).strip()
+                if "rutracker_username" in overrides
+                else str(cfg.get("rutracker_username") or "").strip()
+            )
+            password = (
+                str(overrides["rutracker_password"])
+                if "rutracker_password" in overrides and overrides["rutracker_password"] != ""
+                else str(cfg.get("rutracker_password") or "")
+            )
+            cookie = (
+                str(overrides["rutracker_cookie"]).strip()
+                if "rutracker_cookie" in overrides and overrides["rutracker_cookie"].strip() != ""
+                else str(cfg.get("rutracker_cookie") or "").strip()
+            )
+            if not (cookie or (username and password)):
+                return {"ok": False, "message": "Укажите логин и пароль или Cookie RuTracker"}
+            provider = RuTrackerProvider(
+                base,
+                mirrors,
+                username=username,
+                password=password,
+                cookie=cookie,
+                timeout=20.0,
+            )
+            try:
+                releases = await provider.search("Мажор")
+                active = provider.active_base_url or provider.base_url
+                return {
+                    "ok": True,
+                    "message": f"RuTracker доступен (зеркало {active}), найдено раздач по запросу «Мажор»: {len(releases)}",
+                }
+            except ProviderError as exc:
+                return {"ok": False, "message": str(exc)}
+            except Exception as exc:
+                return {"ok": False, "message": f"Не удалось проверить RuTracker: {exc}"}
 
         if body.service == "jellyfin":
             url_override = str(overrides.get("jellyfin_url") or "").strip() or None

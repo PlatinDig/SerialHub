@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from typing import Any, Iterable
-from urllib.parse import quote, urljoin
+from urllib.parse import quote, urlencode, urljoin
 
 import httpx
 from bs4 import BeautifulSoup
@@ -233,8 +233,16 @@ def release_from_public(payload: dict[str, Any]) -> Release:
             magnet = None
     if download_url:
         download_url = is_http_url(str(download_url), max_length=2000)
+    raw_url = is_http_url(payload.get("url"), max_length=1000)
     if not magnet and not download_url:
-        raise ValueError("У раздачи нет magnet-ссылки или URL для скачивания")
+        # RuTracker releases expose only the topic page: the server resolves
+        # the magnet link right before handing the torrent to qBittorrent.
+        if not (
+            source == "rutracker"
+            and raw_url
+            and re.search(r"[?&]t=\d+", str(raw_url))
+        ):
+            raise ValueError("У раздачи нет magnet-ссылки или URL для скачивания")
     if magnet:
         magnet = magnet_with_title(str(magnet), title)
     raw_hash = str(payload.get("info_hash") or "").strip()
@@ -245,7 +253,9 @@ def release_from_public(payload: dict[str, Any]) -> Release:
         info_hash = extract_info_hash(raw_hash) or extract_info_hash(str(magnet or ""))
     release_id = str(payload.get("id") or "").strip()
     if not release_id:
-        digest = hashlib.sha1(f"{source}|{title}|{download_url or magnet}".encode()).hexdigest()[:20]
+        digest = hashlib.sha1(
+            f"{source}|{title}|{download_url or magnet or raw_url or ''}".encode()
+        ).hexdigest()[:20]
         release_id = f"{source}:{digest}"
     parsed = parse_release(title)
     quality = str(payload.get("quality") or detect_quality(title))
@@ -275,7 +285,7 @@ def release_from_public(payload: dict[str, Any]) -> Release:
         source=source,
         source_label=str(payload.get("source_label") or source)[:80],
         title=title[:500],
-        url=is_http_url(payload.get("url"), max_length=1000),
+        url=raw_url,
         magnet=str(magnet)[:4000] if magnet else None,
         download_url=str(download_url)[:2000] if download_url else None,
         info_hash=info_hash,
@@ -621,6 +631,570 @@ class RutorProvider:
 
 
 # ---------------------------------------------------------------------------
+# RuTracker (optional, requires login or browser cookies)
+# ---------------------------------------------------------------------------
+
+_RUTRACKER_MOVIE_RUSSIAN = (22, 941, 1666, 376, 106, 100, 312, 1940)
+_RUTRACKER_MOVIE_FOREIGN = (
+    7,
+    187,
+    2090,
+    2221,
+    2091,
+    2092,
+    2093,
+    2200,
+    1950,
+    252,
+    2540,
+    934,
+    505,
+    212,
+    2459,
+    1235,
+    166,
+    101,
+    313,
+    1457,
+)
+_RUTRACKER_SERIES_RUSSIAN = (9, 81, 812, 920)
+_RUTRACKER_SERIES_FOREIGN = (
+    189,
+    842,
+    235,
+    242,
+    819,
+    1531,
+    721,
+    1102,
+    1120,
+    1214,
+    489,
+    387,
+    1359,
+)
+_RUTRACKER_CARTOON_MOVIE = (4, 84, 2343, 930, 2365, 1900, 2258, 521, 208, 539, 2183, 209, 484, 822, 181)
+_RUTRACKER_CARTOON_SERIES = (921, 815, 816, 1460, 498)
+_RUTRACKER_ANIME = (33, 1106, 1105, 599, 1389, 1391, 2491, 1277, 2544, 1642, 1390, 404)
+
+
+def _unique_ids(*groups: Iterable[int]) -> tuple[int, ...]:
+    result: list[int] = []
+    seen: set[int] = set()
+    for group in groups:
+        for item in group:
+            value = int(item)
+            if value not in seen:
+                seen.add(value)
+                result.append(value)
+    return tuple(result)
+
+
+def rutracker_category_ids(
+    media_type: str | None = None,
+    category: str | None = None,
+    *,
+    animation: bool = False,
+) -> tuple[int, ...]:
+    """Map catalog filters to RuTracker forum IDs for the `f=` search parameter.
+
+    Core forums used here:
+      22  — Наше кино, 7 — Зарубежное кино, 4 — Мультфильмы,
+      9 — Русские сериалы, 189 — Зарубежные сериалы,
+      921 — Мультсериалы, 33 — Аниме.
+    Subforums are included because RuTracker search filters by exact forum IDs.
+    """
+    media = media_type if media_type in _MEDIA_TYPES else None
+    cat = category if category in _CATEGORIES else None
+    if animation:
+        if media == "movie":
+            return _unique_ids(_RUTRACKER_CARTOON_MOVIE)
+        if media == "series":
+            return _unique_ids(_RUTRACKER_CARTOON_SERIES, _RUTRACKER_ANIME)
+        return _unique_ids(_RUTRACKER_CARTOON_MOVIE, _RUTRACKER_CARTOON_SERIES, _RUTRACKER_ANIME)
+
+    movie_groups: tuple[Iterable[int], ...]
+    series_groups: tuple[Iterable[int], ...]
+    if cat == "russian":
+        movie_groups = (_RUTRACKER_MOVIE_RUSSIAN,)
+        series_groups = (_RUTRACKER_SERIES_RUSSIAN,)
+    elif cat == "foreign":
+        movie_groups = (_RUTRACKER_MOVIE_FOREIGN,)
+        series_groups = (_RUTRACKER_SERIES_FOREIGN,)
+    else:
+        movie_groups = (_RUTRACKER_MOVIE_RUSSIAN, _RUTRACKER_MOVIE_FOREIGN)
+        series_groups = (_RUTRACKER_SERIES_RUSSIAN, _RUTRACKER_SERIES_FOREIGN)
+
+    if media == "movie":
+        return _unique_ids(*movie_groups)
+    if media == "series":
+        return _unique_ids(*series_groups)
+    return _unique_ids(*movie_groups, *series_groups)
+
+
+def _rutracker_wildcard_query(query: str) -> str:
+    search = re.sub(r"[^a-zA-Zа-яА-ЯёЁ0-9]+", "%", query.strip())
+    return search.replace("-", " ") or query.strip()
+
+
+def _decode_rutracker_response(response: httpx.Response) -> str:
+    raw = response.content
+    encoding = ""
+    try:
+        encoding = response.charset_encoding or ""
+    except Exception:  # pragma: no cover - defensive around malformed headers
+        encoding = ""
+    candidates: list[str] = []
+    if encoding:
+        candidates.append(encoding)
+    candidates.extend(["utf-8", "cp1251"])
+    for item in candidates:
+        try:
+            return raw.decode(item)
+        except (LookupError, UnicodeDecodeError):
+            continue
+    return raw.decode("cp1251", errors="replace")
+
+
+def _parse_rutracker_date(row: Any) -> str | None:
+    cell = row.select_one("td:nth-of-type(10)")
+    if cell is not None:
+        raw = str(cell.get("data-ts_text") or "").strip()
+        if re.fullmatch(r"\d{9,11}", raw):
+            try:
+                return datetime.fromtimestamp(int(raw), tz=timezone.utc).isoformat(timespec="seconds")
+            except (ValueError, OSError, OverflowError):
+                pass
+        parsed = parse_rutor_date(cell.get_text(" ", strip=True))
+        if parsed:
+            return parsed
+    for candidate in row.select("td[data-ts_text]"):
+        raw = str(candidate.get("data-ts_text") or "").strip()
+        if re.fullmatch(r"\d{10}", raw):
+            try:
+                return datetime.fromtimestamp(int(raw), tz=timezone.utc).isoformat(timespec="seconds")
+            except (ValueError, OSError, OverflowError):
+                continue
+    return None
+
+
+def parse_rutracker_search_html(html: str, base_url: str) -> list[Release]:
+    soup = BeautifulSoup(html, "html.parser")
+    site = base_url.rstrip("/") + "/"
+    forum_base = site + "forum/"
+    releases: list[Release] = []
+    seen: set[str] = set()
+
+    for row in soup.select("table#tor-tbl tr"):
+        title_link = row.select_one("td.t-title-col a.tLink, a.tLink, a[data-topic_id]")
+        if title_link is None:
+            continue
+        href = str(title_link.get("href") or "")
+        topic_id = str(title_link.get("data-topic_id") or "").strip()
+        if not topic_id:
+            match = re.search(r"[?&]t=(\d+)", href)
+            if match:
+                topic_id = match.group(1)
+        if not topic_id or topic_id in seen:
+            continue
+        magnet_link = row.select_one('a[href^="magnet:"]')
+        download_link = row.select_one("td.tor-size a.tr-dl, a.tr-dl")
+        if download_link is None and magnet_link is None:
+            continue
+        seen.add(topic_id)
+        title = title_link.get_text(" ", strip=True)[:500]
+        if not title:
+            continue
+
+        magnet = None
+        if magnet_link is not None:
+            raw_magnet = str(magnet_link.get("href") or "").strip().replace("&amp;", "&")
+            if raw_magnet.lower().startswith("magnet:") and not any(ord(ch) < 32 for ch in raw_magnet):
+                magnet = magnet_with_title(raw_magnet[:4000], title)
+
+        size_cell = row.select_one("td.tor-size")
+        size_bytes = None
+        if size_cell is not None:
+            raw_size = str(size_cell.get("data-ts_text") or "").strip()
+            if re.fullmatch(r"\d+", raw_size):
+                size_bytes = int(raw_size)
+            else:
+                size_bytes = parse_size_to_bytes(size_cell.get_text(" ", strip=True))
+
+        seeders_el = row.select_one("b.seedmed, td.seedmed, td:nth-of-type(7) b")
+        if seeders_el is None:
+            seeders_el = row.select_one("td:nth-of-type(7)")
+        leechers_el = row.select_one("b.leechmed, td.leechmed, td:nth-of-type(8)")
+        seeders = _first_int(seeders_el.get_text(" ", strip=True) if seeders_el else "")
+        leechers = _first_int(leechers_el.get_text(" ", strip=True) if leechers_el else "")
+
+        topic_url = is_http_url(
+            urljoin(forum_base, href or f"viewtopic.php?t={topic_id}"), max_length=1000
+        )
+        if topic_url is None:
+            topic_url = is_http_url(f"{forum_base}viewtopic.php?t={topic_id}", max_length=1000)
+        releases.append(
+            Release(
+                id=f"rutracker:{topic_id}",
+                source="rutracker",
+                source_label="RuTracker",
+                title=title,
+                url=topic_url,
+                magnet=magnet,
+                download_url=None,
+                info_hash=extract_info_hash(magnet),
+                size_bytes=size_bytes,
+                seeders=seeders,
+                leechers=leechers,
+                published_at=_parse_rutracker_date(row),
+                quality=detect_quality(title),
+                source_type=detect_source_type(title),
+                group=detect_group(title),
+                parsed=parse_release(title),
+            )
+        )
+    return releases
+
+
+def parse_rutracker_topic_magnet(html: str) -> str | None:
+    soup = BeautifulSoup(html, "html.parser")
+    link = (
+        soup.select_one('table.attach a.magnet-link[href^="magnet:"]')
+        or soup.select_one('a.magnet-link[href^="magnet:"]')
+        or soup.select_one('a[href^="magnet:"]')
+    )
+    if link is None:
+        return None
+    raw = str(link.get("href") or "").strip().replace("&amp;", "&")
+    if not raw.lower().startswith("magnet:") or any(ord(ch) < 32 for ch in raw):
+        return None
+    return raw[:4000]
+
+
+def _rutracker_auth_error_message(html: str) -> str:
+    soup = BeautifulSoup(html, "html.parser")
+    node = soup.select_one("h4.warnColor1.tCenter.mrg_16, div.msg-main")
+    return node.get_text(" ", strip=True)[:300] if node else ""
+
+
+def _is_rutracker_login_page(response: httpx.Response, html: str) -> bool:
+    if "login.php" in str(response.url):
+        return True
+    for item in response.history:
+        location = str(item.headers.get("location") or "")
+        if "login.php" in location:
+            return True
+    return bool(re.search(r'name=["\']login_username["\']', html))
+
+
+def _rutracker_html_error(response: httpx.Response, html: str) -> ProviderError | None:
+    cf_header = str(response.headers.get("cf-mitigated") or "").lower()
+    if response.status_code == 403 or cf_header or _is_cloudflare_challenge(html):
+        if response.status_code == 403 or cf_header or "just a moment" in html.lower() or "cf-chl" in html.lower() or "challenge-platform" in html.lower():
+            message = (
+                "RuTracker закрыт Cloudflare-проверкой. Укажите рабочее зеркало, "
+                "Cookie из браузера или используйте Prowlarr."
+            )
+            return ProviderError(message)
+    if response.status_code == 429:
+        return ProviderError("RuTracker ограничил частоту запросов (429). Попробуйте позже.")
+    if response.status_code >= 400:
+        return ProviderError(f"RuTracker ответил ошибкой {response.status_code}")
+    return None
+
+
+def _parse_cookie_header(value: str) -> dict[str, str]:
+    cookies: dict[str, str] = {}
+    for part in str(value or "").split(";"):
+        if "=" not in part:
+            continue
+        key, raw_value = part.split("=", 1)
+        key = key.strip()
+        if key:
+            cookies[key] = raw_value.strip()
+    return cookies
+
+
+def _build_cookie_header(cookies: dict[str, str]) -> str:
+    return "; ".join(f"{key}={value}" for key, value in cookies.items())
+
+
+_RUTRACKER_GOOD_MIRRORS: dict[tuple[str, ...], str] = {}
+
+
+class RuTrackerProvider:
+    name = "rutracker"
+    label = "RuTracker"
+
+    def __init__(
+        self,
+        base_url: str,
+        mirrors: Iterable[str] | str | None = None,
+        *,
+        username: str = "",
+        password: str = "",
+        cookie: str = "",
+        timeout: float = 20.0,
+    ):
+        self.base_url = str(base_url or "").strip().rstrip("/")
+        self.candidates = _rutor_candidates(self.base_url, mirrors)
+        self.mirrors = self.candidates[1:]
+        self.username = str(username or "").strip()
+        self.password = str(password or "")
+        raw_cookie = str(cookie or "").strip()
+        self.override_cookie = "".join(
+            ch for ch in raw_cookie if ord(ch) >= 32 and ord(ch) != 127
+        )
+        self.timeout = timeout
+        self.active_base_url: str | None = None
+        self._cookies: dict[str, str] = {}
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.override_cookie or (self.username and self.password))
+
+    def _cookie_for(self, base_url: str) -> str:
+        return self._cookies.get(base_url) or self.override_cookie
+
+    def _collect_cookies(self, base_url: str, response: httpx.Response) -> str:
+        merged = _parse_cookie_header(self._cookie_for(base_url))
+        for item in [*response.history, response]:
+            for key, value in item.cookies.items():
+                merged[key] = value
+        header = _build_cookie_header(merged)
+        if header:
+            self._cookies[base_url] = header
+        return header
+
+    async def _request(
+        self,
+        http: httpx.AsyncClient,
+        base_url: str,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        content: bytes | None = None,
+    ) -> httpx.Response:
+        request_headers = {
+            "User-Agent": USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        }
+        if headers:
+            request_headers.update(headers)
+        cookie = self._cookie_for(base_url)
+        if cookie:
+            request_headers["Cookie"] = cookie
+        try:
+            if method == "POST":
+                return await http.post(url, headers=request_headers, content=content, timeout=self.timeout)
+            return await http.get(url, headers=request_headers, timeout=self.timeout)
+        except httpx.TimeoutException as exc:
+            raise ProviderError("RuTracker не ответил вовремя") from exc
+        except httpx.HTTPError as exc:
+            raise ProviderError(f"Не удалось подключиться к RuTracker: {exc.__class__.__name__}") from exc
+
+    def _checked_html(self, response: httpx.Response) -> str:
+        html = _decode_rutracker_response(response)
+        error = _rutracker_html_error(response, html)
+        if error is not None:
+            raise error
+        return html
+
+    async def _login(self, http: httpx.AsyncClient, base_url: str) -> None:
+        if not (self.username and self.password):
+            raise ProviderError(
+                "Сессия RuTracker недействительна. Укажите Cookie из браузера или логин и пароль в настройках."
+            )
+        login_url = f"{base_url}/forum/login.php"
+        fields = {
+            "login_username": self.username,
+            "login_password": self.password,
+            "login": "Login",
+            "redirect": "index.php",
+        }
+        try:
+            body = urlencode(fields, encoding="cp1251").encode("ascii")
+        except UnicodeEncodeError as exc:
+            raise ProviderError("Логин или пароль RuTracker содержат неподдерживаемые символы") from exc
+        response = await self._request(
+            http,
+            base_url,
+            "POST",
+            login_url,
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Referer": login_url,
+                "Origin": base_url,
+            },
+            content=body,
+        )
+        html = self._checked_html(response)
+        cookie_header = self._collect_cookies(base_url, response)
+        has_session = "bb_session=" in cookie_header
+        logged_in_marker = 'id="logged-in-username"' in html or "id='logged-in-username'" in html
+        login_form = bool(re.search(r'name=["\']login_username["\']', html))
+        if not (logged_in_marker or (has_session and not login_form)):
+            message = _rutracker_auth_error_message(html)
+            if message:
+                raise ProviderError(f"RuTracker отклонил вход: {message}")
+            raise ProviderError(
+                "RuTracker отклонил вход. Проверьте логин и пароль или укажите Cookie из браузера."
+            )
+
+    async def _get_html(self, http: httpx.AsyncClient, base_url: str, url: str) -> str:
+        if not self._cookie_for(base_url):
+            if self.username and self.password:
+                await self._login(http, base_url)
+            else:
+                raise ProviderError("Укажите логин и пароль или Cookie RuTracker в настройках")
+        response = await self._request(http, base_url, "GET", url)
+        html = self._checked_html(response)
+        if _is_rutracker_login_page(response, html):
+            if self.username and self.password:
+                await self._login(http, base_url)
+                response = await self._request(http, base_url, "GET", url)
+                html = self._checked_html(response)
+                if not _is_rutracker_login_page(response, html):
+                    return html
+            raise ProviderError(
+                "Сессия RuTracker недействительна или истекла. Обновите Cookie из браузера или проверьте логин и пароль."
+            )
+        return html
+
+    async def _fetch_search(
+        self,
+        http: httpx.AsyncClient,
+        base_url: str,
+        category_ids: tuple[int, ...],
+        query: str,
+    ) -> list[Release]:
+        wildcard = _rutracker_wildcard_query(query)
+        try:
+            encoded = quote(wildcard, safe="", encoding="cp1251")
+        except UnicodeEncodeError as exc:
+            raise ProviderError("Поисковый запрос содержит символы, несовместимые с RuTracker") from exc
+        params = [f"nm={encoded}"]
+        if category_ids:
+            params.append("f=" + ",".join(str(item) for item in category_ids))
+        url = f"{base_url}/forum/tracker.php?{'&'.join(params)}"
+        html = await self._get_html(http, base_url, url)
+        return parse_rutracker_search_html(html, base_url)
+
+    def _ordered_candidates(self, preferred_url: str | None = None) -> list[str]:
+        candidates = list(self.candidates)
+        cache_key = tuple(self.candidates)
+        preferred = preferred_url or _RUTRACKER_GOOD_MIRRORS.get(cache_key)
+        if preferred:
+            for base in list(candidates):
+                if preferred == base or (preferred_url and preferred_url.startswith(base)):
+                    if preferred_url:
+                        preferred = base
+                    candidates.remove(base)
+                    candidates.insert(0, base)
+                    break
+        return candidates
+
+    async def search(
+        self,
+        query: str,
+        client: httpx.AsyncClient | None = None,
+        *,
+        media_type: str | None = None,
+        category: str | None = None,
+        animation: bool = False,
+    ) -> list[Release]:
+        query = query.strip()
+        if not query:
+            return []
+        if not self.candidates:
+            raise ProviderError("Не указан адрес RuTracker")
+        if not self.configured:
+            raise ProviderError("RuTracker не настроен: укажите логин и пароль или Cookie")
+        category_ids = rutracker_category_ids(media_type, category, animation=animation)
+        candidates = self._ordered_candidates()
+        cache_key = tuple(self.candidates)
+        owns_client = client is None
+        http = client or httpx.AsyncClient(
+            timeout=self.timeout, follow_redirects=True, headers={"User-Agent": USER_AGENT}
+        )
+        errors: list[tuple[str, ProviderError]] = []
+        try:
+            for index, base_url in enumerate(candidates):
+                try:
+                    releases = await self._fetch_search(http, base_url, category_ids, query)
+                except ProviderError as exc:
+                    errors.append((base_url, exc))
+                    logger.info("RuTracker mirror %s failed: %s", base_url, exc)
+                    continue
+                self.active_base_url = base_url
+                if len(self.candidates) > 1:
+                    _RUTRACKER_GOOD_MIRRORS[cache_key] = base_url
+                if index:
+                    candidates.pop(index)
+                    candidates.insert(0, base_url)
+                return dedupe_releases(releases)
+            if len(errors) == 1:
+                raise errors[0][1]
+            details = "; ".join(f"{url} — {exc}" for url, exc in errors)
+            raise ProviderError(f"RuTracker недоступен ни на одном зеркале: {details}")
+        finally:
+            if owns_client:
+                await http.aclose()
+
+    async def resolve_magnet(
+        self,
+        topic_url: str,
+        *,
+        title: str | None = None,
+        client: httpx.AsyncClient | None = None,
+    ) -> str:
+        if not self.configured:
+            raise ProviderError("RuTracker не настроен: укажите логин и пароль или Cookie")
+        match = re.search(r"[?&]t=(\d+)", str(topic_url or ""))
+        if not match:
+            raise ProviderError("Не удалось определить тему RuTracker по ссылке")
+        topic_id = match.group(1)
+        if not self.candidates:
+            raise ProviderError("Не указан адрес RuTracker")
+        # Never request an arbitrary host supplied by a client: only configured
+        # base/mirror URLs are allowed (SSRF protection).
+        candidates = self._ordered_candidates(str(topic_url or ""))
+        cache_key = tuple(self.candidates)
+        owns_client = client is None
+        http = client or httpx.AsyncClient(
+            timeout=self.timeout, follow_redirects=True, headers={"User-Agent": USER_AGENT}
+        )
+        errors: list[tuple[str, ProviderError]] = []
+        try:
+            for index, base_url in enumerate(candidates):
+                url = f"{base_url}/forum/viewtopic.php?t={topic_id}"
+                try:
+                    html = await self._get_html(http, base_url, url)
+                    magnet = parse_rutracker_topic_magnet(html)
+                    if not magnet:
+                        raise ProviderError("На странице темы RuTracker не найдена magnet-ссылка")
+                except ProviderError as exc:
+                    errors.append((base_url, exc))
+                    logger.info("RuTracker topic via %s failed: %s", base_url, exc)
+                    continue
+                self.active_base_url = base_url
+                if len(self.candidates) > 1:
+                    _RUTRACKER_GOOD_MIRRORS[cache_key] = base_url
+                if index:
+                    candidates.pop(index)
+                    candidates.insert(0, base_url)
+                return magnet_with_title(magnet, title) or magnet
+            if len(errors) == 1:
+                raise errors[0][1]
+            details = "; ".join(f"{url} — {exc}" for url, exc in errors)
+            raise ProviderError(f"RuTracker недоступен ни на одном зеркале: {details}")
+        finally:
+            if owns_client:
+                await http.aclose()
+
+
+# ---------------------------------------------------------------------------
 # Prowlarr (optional)
 # ---------------------------------------------------------------------------
 
@@ -795,6 +1369,39 @@ class ProviderManager:
     def __init__(self, settings: SettingsService):
         self.settings = settings
 
+    @staticmethod
+    def _rutracker_provider(cfg: dict[str, Any]) -> RuTrackerProvider | None:
+        base = str(cfg.get("rutracker_base_url") or "").strip()
+        username = str(cfg.get("rutracker_username") or "").strip()
+        password = str(cfg.get("rutracker_password") or "")
+        cookie = str(cfg.get("rutracker_cookie") or "").strip()
+        if not base or not (cookie or (username and password)):
+            return None
+        return RuTrackerProvider(
+            base,
+            cfg.get("rutracker_mirrors"),
+            username=username,
+            password=password,
+            cookie=cookie,
+        )
+
+    async def resolve_magnet(
+        self,
+        release: Release,
+        *,
+        timeout: float | None = None,
+    ) -> str:
+        if release.source != "rutracker":
+            raise ProviderError(f"Источник «{release.source}» не поддерживает получение magnet по ссылке темы")
+        cfg = self.settings.effective()
+        provider = self._rutracker_provider(cfg)
+        if provider is None:
+            raise ProviderError("RuTracker не настроен: укажите логин и пароль или Cookie")
+        if timeout is not None:
+            provider.timeout = timeout
+        topic_url = release.url or release.download_url or ""
+        return await provider.resolve_magnet(topic_url, title=release.title)
+
     async def search(
         self,
         queries: str | Iterable[str],
@@ -819,14 +1426,24 @@ class ProviderManager:
             if q and key not in seen_queries:
                 seen_queries.add(key)
                 cleaned.append(q)
-        if not cleaned:
-            return SearchOutcome(providers={"rutor": {"configured": True, "ok": True, "count": 0}})
-
         cfg = self.settings.effective()
+        if not cleaned:
+            statuses: dict[str, dict[str, Any]] = {
+                "rutor": {"configured": True, "ok": True, "count": 0}
+            }
+            if cfg.get("prowlarr_url") and cfg.get("prowlarr_api_key"):
+                statuses["prowlarr"] = {"configured": True, "ok": True, "count": 0}
+            if self._rutracker_provider(cfg) is not None:
+                statuses["rutracker"] = {"configured": True, "ok": True, "count": 0}
+            return SearchOutcome(providers=statuses)
+
         rutor = RutorProvider(cfg["rutor_base_url"], cfg.get("rutor_mirrors"))
         providers: list[tuple[str, Any]] = [("rutor", rutor)]
         if cfg.get("prowlarr_url") and cfg.get("prowlarr_api_key"):
             providers.append(("prowlarr", ProwlarrProvider(cfg["prowlarr_url"], cfg["prowlarr_api_key"])))
+        rutracker = self._rutracker_provider(cfg)
+        if rutracker is not None:
+            providers.append(("rutracker", rutracker))
 
         outcome = SearchOutcome()
         statuses: dict[str, dict[str, Any]] = {

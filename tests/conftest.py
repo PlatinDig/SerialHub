@@ -23,6 +23,7 @@ from app.providers import (
     ProviderManager,
     ProwlarrProvider,
     Release,
+    RuTrackerProvider,
     RutorProvider,
     SearchOutcome,
     dedupe_releases,
@@ -973,6 +974,13 @@ def app(
 
     monkeypatch.setattr(QBittorrentClient, "from_settings", classmethod(fake_from_settings))
     monkeypatch.setattr(ProviderManager, "search", fake_providers.search)
+
+    async def fake_resolve_magnet(self, release, *, timeout=None):
+        del self, timeout
+        topic = str(release.id or release.url or "rutracker").split(":")[-1]
+        return f"magnet:?xt=urn:btih:{make_hash('rutracker-' + topic)}&dn=serialhub-test"
+
+    monkeypatch.setattr(ProviderManager, "resolve_magnet", fake_resolve_magnet)
     monkeypatch.setattr(TMDBClient, "get_series", fake_get_series)
     monkeypatch.setattr(TMDBClient, "refresh_air_info", fake_refresh_air_info)
     monkeypatch.setattr(TMDBClient, "browse", fake_browse)
@@ -982,6 +990,7 @@ def app(
     monkeypatch.setattr(KinopoiskClient, "browse", fake_kp_browse)
     monkeypatch.setattr(KinopoiskClient, "test_connection", fake_kp_test)
     monkeypatch.setattr(RutorProvider, "search", fake_rutor_search)
+    monkeypatch.setattr(RuTrackerProvider, "search", fake_prowlarr_search)
     monkeypatch.setattr(ProwlarrProvider, "search", fake_prowlarr_search)
     monkeypatch.setattr(JellyfinClient, "test_connection", fake_jf_test)
     monkeypatch.setattr(JellyfinClient, "refresh_library", fake_jf_refresh)

@@ -71,6 +71,11 @@ class SettingsIn(BaseModel):
     metadata_provider: Literal["tmdb", "kinopoisk"] | None = None
     rutor_base_url: str | None = Field(default=None, max_length=2048)
     rutor_mirrors: str | None = Field(default=None, max_length=4096)
+    rutracker_base_url: str | None = Field(default=None, max_length=2048)
+    rutracker_mirrors: str | None = Field(default=None, max_length=4096)
+    rutracker_username: str | None = Field(default=None, max_length=256)
+    rutracker_password: str | None = Field(default=None, max_length=4096)
+    rutracker_cookie: str | None = Field(default=None, max_length=4096)
     prowlarr_url: str | None = Field(default=None, max_length=2048)
     prowlarr_api_key: str | None = Field(default=None, max_length=4096)
     jellyfin_url: str | None = Field(default=None, max_length=2048)
@@ -82,7 +87,7 @@ class SettingsIn(BaseModel):
 
 
 class TestConnectionIn(BaseModel):
-    service: Literal["qbittorrent", "tmdb", "kinopoisk", "prowlarr", "rutor", "jellyfin"]
+    service: Literal["qbittorrent", "tmdb", "kinopoisk", "prowlarr", "rutor", "rutracker", "jellyfin"]
     overrides: dict[str, Any] = Field(default_factory=dict, max_length=20)
 
 

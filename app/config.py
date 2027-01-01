@@ -7,10 +7,19 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "СериалХаб"
-APP_VERSION = "1.6.3"
+APP_VERSION = "1.6.4"
 
 QUALITY_VALUES = ("any", "2160p", "1080p", "720p", "sd")
-SECRET_FIELDS = ("qbittorrent_password", "qbittorrent_api_key", "tmdb_api_key", "kinopoisk_api_key", "prowlarr_api_key", "jellyfin_api_key")
+SECRET_FIELDS = (
+    "qbittorrent_password",
+    "qbittorrent_api_key",
+    "tmdb_api_key",
+    "kinopoisk_api_key",
+    "prowlarr_api_key",
+    "jellyfin_api_key",
+    "rutracker_password",
+    "rutracker_cookie",
+)
 BOOL_FIELDS = ("monitor_enabled", "qbittorrent_verify_ssl")
 METADATA_PROVIDERS = ("tmdb", "kinopoisk")
 KINOPOISK_API_VARIANTS = ("poiskkino", "kinopoiskapiunofficial")
@@ -32,6 +41,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "metadata_provider": "tmdb",
     "rutor_base_url": "https://rutor.info",
     "rutor_mirrors": "https://rutor.info, https://rutor.is",
+    "rutracker_base_url": "https://rutracker.org",
+    "rutracker_mirrors": "https://rutracker.org, https://rutracker.net",
+    "rutracker_username": "",
+    "rutracker_password": "",
+    "rutracker_cookie": "",
     "prowlarr_url": "",
     "prowlarr_api_key": "",
     "jellyfin_url": "",
@@ -96,6 +110,11 @@ class EnvConfig:
             "QBITTORRENT_TAGS": ("qbittorrent_tags", str),
             "RUTOR_BASE_URL": ("rutor_base_url", str),
             "RUTOR_MIRRORS": ("rutor_mirrors", str),
+            "RUTRACKER_BASE_URL": ("rutracker_base_url", str),
+            "RUTRACKER_MIRRORS": ("rutracker_mirrors", str),
+            "RUTRACKER_USERNAME": ("rutracker_username", str),
+            "RUTRACKER_PASSWORD": ("rutracker_password", str),
+            "RUTRACKER_COOKIE": ("rutracker_cookie", str),
             "TMDB_API_KEY": ("tmdb_api_key", str),
             "KINOPOISK_API_KEY": ("kinopoisk_api_key", str),
             "KINOPOISK_BASE_URL": ("kinopoisk_base_url", str),

@@ -100,6 +100,12 @@ def _reset_mirror_cache():
 class _Settings:
     def __init__(self, **values):
         self.values = dict(DEFAULT_SETTINGS)
+        # Focus these tests on RuTracker/Rutor/Prowlarr aggregation.
+        self.values.update(
+            megapeer_enabled=False,
+            torrentgalaxy_enabled=False,
+            piratebay_enabled=False,
+        )
         self.values.update(values)
 
     def effective(self):

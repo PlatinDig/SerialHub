@@ -20,12 +20,15 @@ from app.kinopoisk import KinopoiskClient, KinopoiskError
 from app.main import create_app
 from app.jellyfin import JellyfinClient, JellyfinError
 from app.providers import (
+    MegaPeerProvider,
+    PirateBayProvider,
     ProviderManager,
     ProwlarrProvider,
     Release,
     RuTrackerProvider,
     RutorProvider,
     SearchOutcome,
+    TorrentGalaxyProvider,
     dedupe_releases,
     extract_info_hash,
     release_from_public,
@@ -991,6 +994,9 @@ def app(
     monkeypatch.setattr(KinopoiskClient, "test_connection", fake_kp_test)
     monkeypatch.setattr(RutorProvider, "search", fake_rutor_search)
     monkeypatch.setattr(RuTrackerProvider, "search", fake_prowlarr_search)
+    monkeypatch.setattr(MegaPeerProvider, "search", fake_prowlarr_search)
+    monkeypatch.setattr(TorrentGalaxyProvider, "search", fake_prowlarr_search)
+    monkeypatch.setattr(PirateBayProvider, "search", fake_prowlarr_search)
     monkeypatch.setattr(ProwlarrProvider, "search", fake_prowlarr_search)
     monkeypatch.setattr(JellyfinClient, "test_connection", fake_jf_test)
     monkeypatch.setattr(JellyfinClient, "refresh_library", fake_jf_refresh)

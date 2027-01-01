@@ -13,10 +13,10 @@ import {
   qualityBadge,
   safeHttpUrl,
   toast,
-} from "./core.js?v=1.6.4";
-import { emit, on, refreshStatus, refreshSubscriptions, state } from "./store.js?v=1.6.4";
-import { openSeriesDetail } from "./series.js?v=1.6.4";
-import { openSubscribeModal } from "./subscribe.js?v=1.6.4";
+} from "./core.js?v=1.6.5";
+import { emit, on, refreshStatus, refreshSubscriptions, state } from "./store.js?v=1.6.5";
+import { openSeriesDetail } from "./series.js?v=1.6.5";
+import { openSubscribeModal } from "./subscribe.js?v=1.6.5";
 
 const catalogState = {
   tab: "series",
@@ -162,7 +162,8 @@ function seedersClass(n) {
 
 function torrentRowHtml(r, sets) {
   const downloaded = isDownloaded(r, sets);
-  const canGrab = Boolean(r.magnet || r.download_url || (r.source === "rutracker" && r.url));
+  const lazySource = r.source === "rutracker" || r.source === "megapeer";
+  const canGrab = Boolean(r.magnet || r.download_url || (lazySource && r.url));
   const safeUrl = safeHttpUrl(r.url);
   const title = safeUrl
     ? `<a class="torrent-title" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">${esc(r.title)}</a>`
@@ -195,11 +196,23 @@ function torrentRowHtml(r, sets) {
     </div>`;
 }
 
+const SOURCE_LABELS = {
+  rutor: "Rutor",
+  rutracker: "RuTracker",
+  megapeer: "MegaPeer",
+  torrentgalaxy: "TorrentGalaxy",
+  piratebay: "The Pirate Bay",
+  prowlarr: "Prowlarr",
+};
+
+function sourceLabel(name) {
+  return SOURCE_LABELS[name] || name;
+}
+
 function providersSummary(providers) {
   const parts = [];
   for (const [name, info] of Object.entries(providers || {})) {
-    const label = name === "rutor" ? "Rutor" : name === "rutracker" ? "RuTracker" : name === "prowlarr" ? "Prowlarr" : name;
-    parts.push(`${label}: ${info.ok ? `${info.count} раздач` : "недоступен"}`);
+    parts.push(`${sourceLabel(name)}: ${info.ok ? `${info.count} раздач` : "недоступен"}`);
   }
   return parts.join(" · ");
 }
@@ -595,7 +608,7 @@ function renderTorrents(root, cleanups) {
       <div>
         <div class="eyebrow">Раздачи</div>
         <h1>Поиск раздач</h1>
-        <p>Прямой поиск по Rutor, RuTracker и подключённым источникам. Выберите выпуск и скачайте его в qBittorrent — с отслеживанием новых серий или разово.</p>
+        <p>Прямой поиск по Rutor, MegaPeer, TorrentGalaxy, The Pirate Bay, RuTracker и подключённым источникам. Выберите выпуск и скачайте его в qBittorrent — с отслеживанием новых серий или разово.</p>
       </div>
     </div>
 
@@ -855,7 +868,7 @@ function renderTorrentPlaceholder(results) {
     <div class="empty">
       <div class="empty-icon">${icon("magnet")}</div>
       <h3>Найдите раздачи сериала или фильма</h3>
-      <p>Введите название так, как оно пишется на трекерах. По умолчанию поиск идёт по всем категориям Rutor (российские и иностранные сериалы и фильмы), а также по RuTracker и Prowlarr, если они настроены.</p>
+      <p>Введите название так, как оно пишется на трекерах. По умолчанию поиск идёт по Rutor, MegaPeer, TorrentGalaxy и The Pirate Bay (российские и иностранные сериалы и фильмы, мультипликация), а также по RuTracker и Prowlarr, если они настроены.</p>
       <div class="chip-row" style="justify-content:center">
         ${SUGGESTIONS.map((s) => `<button class="chip" type="button" data-suggestion="${esc(s)}">${icon("search")} ${esc(s)}</button>`).join("")}
       </div>

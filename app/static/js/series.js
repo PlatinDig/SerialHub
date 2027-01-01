@@ -15,9 +15,9 @@ import {
   qualityBadge,
   safeHttpUrl,
   toast,
-} from "./core.js?v=1.6.4";
-import { emit, refreshSubscriptions, state } from "./store.js?v=1.6.4";
-import { openSubscribeModal } from "./subscribe.js?v=1.6.4";
+} from "./core.js?v=1.6.5";
+import { emit, refreshSubscriptions, state } from "./store.js?v=1.6.5";
+import { openSubscribeModal } from "./subscribe.js?v=1.6.5";
 
 function localToday() {
   const d = new Date();
@@ -293,7 +293,8 @@ export function openSeriesDetail(seriesId, source = "tmdb", mediaType = "series"
         const warnings = data?.warnings || [];
 
         if (meta) {
-          const parts = Object.entries(data?.providers || {}).map(([name, info]) => `${name === "rutor" ? "Rutor" : name === "rutracker" ? "RuTracker" : name === "prowlarr" ? "Prowlarr" : name}: ${info.ok ? info.count : "ошибка"}`);
+          const names = { rutor: "Rutor", rutracker: "RuTracker", megapeer: "MegaPeer", torrentgalaxy: "TorrentGalaxy", piratebay: "The Pirate Bay", prowlarr: "Prowlarr" };
+          const parts = Object.entries(data?.providers || {}).map(([name, info]) => `${names[name] || name}: ${info.ok ? info.count : "ошибка"}`);
           meta.textContent = releases.length ? `Подходящих раздач: ${releases.length}${parts.length ? ` · ${parts.join(" · ")}` : ""}` : "";
         }
 

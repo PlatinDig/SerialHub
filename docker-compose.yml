@@ -1,6 +1,6 @@
 services:
   serialhub:
-    image: platondig/serialhub:1.6.4
+    image: platondig/serialhub:1.6.5
     build: .
     container_name: serialhub
     restart: unless-stopped
@@ -66,6 +66,15 @@ services:
       RUTRACKER_USERNAME: "${RUTRACKER_USERNAME:-}"
       RUTRACKER_PASSWORD: "${RUTRACKER_PASSWORD:-}"
       RUTRACKER_COOKIE: "${RUTRACKER_COOKIE:-}"
+      MEGAPEER_ENABLED: "${MEGAPEER_ENABLED:-true}"
+      MEGAPEER_BASE_URL: "${MEGAPEER_BASE_URL:-https://megapeer.vip}"
+      MEGAPEER_MIRRORS: "${MEGAPEER_MIRRORS:-https://megapeer.vip, https://megapeer.top}"
+      TORRENTGALAXY_ENABLED: "${TORRENTGALAXY_ENABLED:-true}"
+      TORRENTGALAXY_BASE_URL: "${TORRENTGALAXY_BASE_URL:-https://torrentgalaxy.one}"
+      TORRENTGALAXY_MIRRORS: "${TORRENTGALAXY_MIRRORS:-https://torrentgalaxy.one, https://torrentgalaxy.online, https://torrentgalaxy.info}"
+      PIRATEBAY_ENABLED: "${PIRATEBAY_ENABLED:-true}"
+      PIRATEBAY_BASE_URL: "${PIRATEBAY_BASE_URL:-https://apibay.org}"
+      PIRATEBAY_MIRRORS: "${PIRATEBAY_MIRRORS:-https://apibay.org}"
       PROWLARR_URL: "${PROWLARR_URL:-}"
       PROWLARR_API_KEY: "${PROWLARR_API_KEY:-}"
       # Jellyfin: автоматически проставляет название, постер, год и описание.

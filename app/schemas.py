@@ -76,6 +76,15 @@ class SettingsIn(BaseModel):
     rutracker_username: str | None = Field(default=None, max_length=256)
     rutracker_password: str | None = Field(default=None, max_length=4096)
     rutracker_cookie: str | None = Field(default=None, max_length=4096)
+    megapeer_enabled: bool | None = None
+    megapeer_base_url: str | None = Field(default=None, max_length=2048)
+    megapeer_mirrors: str | None = Field(default=None, max_length=4096)
+    torrentgalaxy_enabled: bool | None = None
+    torrentgalaxy_base_url: str | None = Field(default=None, max_length=2048)
+    torrentgalaxy_mirrors: str | None = Field(default=None, max_length=4096)
+    piratebay_enabled: bool | None = None
+    piratebay_base_url: str | None = Field(default=None, max_length=2048)
+    piratebay_mirrors: str | None = Field(default=None, max_length=4096)
     prowlarr_url: str | None = Field(default=None, max_length=2048)
     prowlarr_api_key: str | None = Field(default=None, max_length=4096)
     jellyfin_url: str | None = Field(default=None, max_length=2048)
@@ -87,7 +96,18 @@ class SettingsIn(BaseModel):
 
 
 class TestConnectionIn(BaseModel):
-    service: Literal["qbittorrent", "tmdb", "kinopoisk", "prowlarr", "rutor", "rutracker", "jellyfin"]
+    service: Literal[
+        "qbittorrent",
+        "tmdb",
+        "kinopoisk",
+        "prowlarr",
+        "rutor",
+        "rutracker",
+        "megapeer",
+        "torrentgalaxy",
+        "piratebay",
+        "jellyfin",
+    ]
     overrides: dict[str, Any] = Field(default_factory=dict, max_length=20)
 
 

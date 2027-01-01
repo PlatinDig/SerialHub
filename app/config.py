@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "СериалХаб"
-APP_VERSION = "1.6.4"
+APP_VERSION = "1.6.5"
 
 QUALITY_VALUES = ("any", "2160p", "1080p", "720p", "sd")
 SECRET_FIELDS = (
@@ -20,7 +20,13 @@ SECRET_FIELDS = (
     "rutracker_password",
     "rutracker_cookie",
 )
-BOOL_FIELDS = ("monitor_enabled", "qbittorrent_verify_ssl")
+BOOL_FIELDS = (
+    "monitor_enabled",
+    "qbittorrent_verify_ssl",
+    "megapeer_enabled",
+    "torrentgalaxy_enabled",
+    "piratebay_enabled",
+)
 METADATA_PROVIDERS = ("tmdb", "kinopoisk")
 KINOPOISK_API_VARIANTS = ("poiskkino", "kinopoiskapiunofficial")
 INT_FIELDS = {"monitor_interval_minutes": (5, 1440), "min_seeders_default": (0, 1000)}
@@ -46,6 +52,15 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "rutracker_username": "",
     "rutracker_password": "",
     "rutracker_cookie": "",
+    "megapeer_enabled": True,
+    "megapeer_base_url": "https://megapeer.vip",
+    "megapeer_mirrors": "https://megapeer.vip, https://megapeer.top",
+    "torrentgalaxy_enabled": True,
+    "torrentgalaxy_base_url": "https://torrentgalaxy.one",
+    "torrentgalaxy_mirrors": "https://torrentgalaxy.one, https://torrentgalaxy.online, https://torrentgalaxy.info",
+    "piratebay_enabled": True,
+    "piratebay_base_url": "https://apibay.org",
+    "piratebay_mirrors": "https://apibay.org",
     "prowlarr_url": "",
     "prowlarr_api_key": "",
     "jellyfin_url": "",
@@ -115,6 +130,12 @@ class EnvConfig:
             "RUTRACKER_USERNAME": ("rutracker_username", str),
             "RUTRACKER_PASSWORD": ("rutracker_password", str),
             "RUTRACKER_COOKIE": ("rutracker_cookie", str),
+            "MEGAPEER_BASE_URL": ("megapeer_base_url", str),
+            "MEGAPEER_MIRRORS": ("megapeer_mirrors", str),
+            "TORRENTGALAXY_BASE_URL": ("torrentgalaxy_base_url", str),
+            "TORRENTGALAXY_MIRRORS": ("torrentgalaxy_mirrors", str),
+            "PIRATEBAY_BASE_URL": ("piratebay_base_url", str),
+            "PIRATEBAY_MIRRORS": ("piratebay_mirrors", str),
             "TMDB_API_KEY": ("tmdb_api_key", str),
             "KINOPOISK_API_KEY": ("kinopoisk_api_key", str),
             "KINOPOISK_BASE_URL": ("kinopoisk_base_url", str),
@@ -134,6 +155,13 @@ class EnvConfig:
             defaults["qbittorrent_verify_ssl"] = _env_bool(env.get("QBITTORRENT_VERIFY_SSL"), True)
         if "MONITOR_ENABLED" in env:
             defaults["monitor_enabled"] = _env_bool(env.get("MONITOR_ENABLED"), True)
+        for env_key, setting_key in (
+            ("MEGAPEER_ENABLED", "megapeer_enabled"),
+            ("TORRENTGALAXY_ENABLED", "torrentgalaxy_enabled"),
+            ("PIRATEBAY_ENABLED", "piratebay_enabled"),
+        ):
+            if env_key in env:
+                defaults[setting_key] = _env_bool(env.get(env_key), True)
         if env.get("MONITOR_INTERVAL_MINUTES"):
             try:
                 defaults["monitor_interval_minutes"] = int(env["MONITOR_INTERVAL_MINUTES"])

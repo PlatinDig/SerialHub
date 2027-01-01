@@ -10,7 +10,7 @@
 
 - Каталог **российских и иностранных сериалов и фильмов** из **TMDB** или **Кинопоиска** (источник выбирается в настройках и переключается в каталоге): вкладки «Сериалы / Фильмы», фильтр «Российские / Иностранные / Все», постеры, описания, сезоны, даты выхода серий и продолжительность фильмов.
 - Постеры и фоны кэшируются локально на сервере (`GET /api/images`, файловый кэш в `IMAGES_CACHE_PATH`) после первой загрузки и отдаются с того же origin; браузер при сбое прокси переключается на прямой URL изображения.
-- Поиск раздач по названию (встроенные источники **Rutor** и опционально **RuTracker**, а также **Prowlarr**).
+- Поиск раздач по названию (встроенные источники **Rutor**, **MegaPeer**, **TorrentGalaxy** и **The Pirate Bay**, опционально **RuTracker**, а также **Prowlarr**).
 - Отправка раздачи в **qBittorrent** одним кликом (magnet / `.torrent`, теги,
   папка сохранения, `contentLayout=Subfolder` — удобно для Jellyfin). Авторизация
   в qBittorrent по **API-ключу** (5.2+) или по логину и паролю.
@@ -55,7 +55,7 @@ docker run -d --name serialhub --restart unless-stopped \
   platondig/serialhub:latest
 ```
 
-Теги образа: `1.6.4`, `latest`. Обновление: `docker compose pull && docker compose up -d`
+Теги образа: `1.6.5`, `latest`. Обновление: `docker compose pull && docker compose up -d`
 (или `docker pull platondig/serialhub:latest` и пересоздать контейнер).
 
 Откройте <http://localhost:8088>. База данных хранится в `./data/serialhub.db`,
@@ -228,6 +228,32 @@ cp .env.example .env       # необязательно: настройки мо
   перед добавлением в qBittorrent СериалХаб сам открывает страницу темы с сессией
   RuTracker и достаёт magnet (`.torrent`-ссылки RuTracker требуют cookie, которых нет
   у qBittorrent). Если логин/пароль и Cookie не заданы, источник не участвует в поиске.
+- **MegaPeer** — публичный встроенный источник без регистрации, включён по умолчанию
+  (`megapeer_enabled`). Базовый адрес `https://megapeer.vip` и зеркала
+  (`megapeer_mirrors`, по умолчанию `https://megapeer.vip, https://megapeer.top`)
+  можно изменить в настройках. Поиск идёт по разделам «Наши фильмы» (`79`),
+  «Зарубежные фильмы» (`80`), «Наши сериалы» (`5`), «Зарубежные сериалы» (`6`), а для
+  мультфильмов и мультсериалов — по разделу «Мультипликация» (`76`). В выдаче
+  MegaPeer нет magnet-ссылок: как и для RuTracker, СериалХаб получает magnet со
+  страницы раздачи на сервере перед добавлением в qBittorrent (запросы идут только на
+  настроенный адрес/зеркала). Пустой результат по разделу MegaPeer оформляет редиректом
+  без категории — такой редирект не выполняется, чтобы не подмешивать чужие разделы.
+  При частых запросах возможен ответ `429` (поиск выполняется последовательно).
+- **TorrentGalaxy** — публичный встроенный источник без регистрации, включён по
+  умолчанию (`torrentgalaxy_enabled`). Базовый адрес `https://torrentgalaxy.one`,
+  зеркала по умолчанию `https://torrentgalaxy.one, https://torrentgalaxy.online,
+  https://torrentgalaxy.info`. Поиск идёт по категориям `Movies` и `TV`, а для
+  мультипликации — по общей выдаче; не-видео категории (музыка, игры, программы и
+  т. д.) отбрасываются. Magnet-ссылки уже есть в результатах поиска (HTML-сущности
+  `&amp;` декодируются). Сайт может требовать JS-проверку (`tgok`) — СериалХаб
+  отправляет cookie `tgok=1` и при неудаче пробует следующее зеркало.
+- **The Pirate Bay** — публичный встроенный источник без регистрации (JSON API
+  `apibay.org`), включён по умолчанию (`piratebay_enabled`). Базовый адрес
+  `https://apibay.org` и зеркала (`piratebay_mirrors`) настраиваются в UI/через
+  окружение. Поиск запрашивает видео-раздачи (`cat=200`), отбрасывает служебный ответ
+  «No results returned» и не-видео категории; для сериалов учитываются категории
+  `205`/`208`/`212`, для фильмов — `201`/`202`/`207`/`209`/`210`/`211`.
+  Magnet-ссылка собирается на сервере из `info_hash` и названия раздачи.
 - **Prowlarr** — опционально. Укажите URL (например `http://localhost:9696`) и
   API-ключ (Settings → General → API Key). Для сериалов используется категория TV
   (`5000`), для фильмов — Movies (`2000`), а прямой поиск проверяет обе
@@ -370,6 +396,15 @@ cp .env.example .env       # необязательно: настройки мо
 | `RUTRACKER_MIRRORS` | `https://rutracker.org, https://rutracker.net` | Зеркала RuTracker через запятую/переносы |
 | `RUTRACKER_USERNAME` / `RUTRACKER_PASSWORD` | — | Логин и пароль аккаунта RuTracker (вход для поиска) |
 | `RUTRACKER_COOKIE` | — | Cookie-строка RuTracker из браузера (альтернатива логину/паролю, обходит Cloudflare) |
+| `MEGAPEER_ENABLED` | `true` | Включить встроенный источник MegaPeer |
+| `MEGAPEER_BASE_URL` | `https://megapeer.vip` | Основной адрес MegaPeer |
+| `MEGAPEER_MIRRORS` | `https://megapeer.vip, https://megapeer.top` | Зеркала MegaPeer через запятую/переносы |
+| `TORRENTGALAXY_ENABLED` | `true` | Включить встроенный источник TorrentGalaxy |
+| `TORRENTGALAXY_BASE_URL` | `https://torrentgalaxy.one` | Основной адрес TorrentGalaxy |
+| `TORRENTGALAXY_MIRRORS` | `https://torrentgalaxy.one, https://torrentgalaxy.online, https://torrentgalaxy.info` | Зеркала TorrentGalaxy через запятую/переносы |
+| `PIRATEBAY_ENABLED` | `true` | Включить встроенный источник The Pirate Bay (apibay) |
+| `PIRATEBAY_BASE_URL` | `https://apibay.org` | Основной адрес API apibay |
+| `PIRATEBAY_MIRRORS` | `https://apibay.org` | Зеркала apibay через запятую/переносы |
 | `PROWLARR_URL` / `PROWLARR_API_KEY` | — | Подключение Prowlarr |
 | `JELLYFIN_URL` / `JELLYFIN_API_KEY` | — | Jellyfin для автоматического применения метаданных (название, постер, год и др.) |
 | `PUID` / `PGID` | `1000` / `1000` | Владелец каталога `/data` внутри контейнера (entrypoint исправляет права и сбрасывает привилегии) |
@@ -389,9 +424,9 @@ cp .env.example .env       # необязательно: настройки мо
 | `GET /api/auth/status` | Включён ли вход по паролю и авторизован ли текущий клиент |
 | `POST /api/auth/login` | Вход по паролю (`{"password": "..."}`), устанавливает HttpOnly cookie сессии |
 | `POST /api/auth/logout` | Выход, сбрасывает cookie сессии |
-| `GET /api/status` | Состояние qBittorrent/TMDB/Кинопоиска/Rutor/RuTracker/Prowlarr/Jellyfin/мониторинга |
+| `GET /api/status` | Состояние qBittorrent/TMDB/Кинопоиска/Rutor/RuTracker/MegaPeer/TorrentGalaxy/The Pirate Bay/Prowlarr/Jellyfin/мониторинга |
 | `GET /api/settings`, `PUT /api/settings` | Чтение и сохранение настроек (секреты замаскированы) |
-| `POST /api/settings/test` | Проверка подключения сервиса (`qbittorrent`, `tmdb`, `kinopoisk`, `prowlarr`, `rutor`, `rutracker`, `jellyfin`) с учётом несохранённых overrides |
+| `POST /api/settings/test` | Проверка подключения сервиса (`qbittorrent`, `tmdb`, `kinopoisk`, `prowlarr`, `rutor`, `rutracker`, `megapeer`, `torrentgalaxy`, `piratebay`, `jellyfin`) с учётом несохранённых overrides |
 | `GET /api/images` | Прокси и файловый кэш постеров/фонов (`path`, `size`); допустимы только TMDB, `kinopoiskapiunofficial.tech` и `*.yandex.net` |
 | `GET /api/series/search` | Каталог/поиск сериалов и фильмов (`source=tmdb\|kinopoisk`, `media_type=series\|movie`, `category=russian\|foreign\|all`; по умолчанию российские сериалы) |
 | `GET /api/series/{id}?source=...&media_type=...` | Карточка сериала или фильма, сезоны (у фильма пустые), `source`/`source_id`, `tracked_subscription_id` |
@@ -471,6 +506,11 @@ cp .env.example .env       # необязательно: настройки мо
   быть закрыт Cloudflare-проверкой для серверных запросов; в этом случае поможет
   Cookie из браузера или Prowlarr. Пароль и Cookie хранятся локально в базе и не
   возвращаются через API. Вёрстка и форумные ID RuTracker могут меняться.
+- **MegaPeer, TorrentGalaxy и The Pirate Bay** — публичные встроенные источники без
+  регистрации; их домены и вёрстка/API могут меняться, поэтому основные адреса и
+  зеркала вынесены в настройки (и переменные окружения). СериалХаб обращается только
+  к настроенным адресам/зеркалам (и не ходит на хосты из клиентских ссылок);
+  источники можно отключить переключателями в настройках.
 - Автоматически скачиваются только релизы, из названия которых удаётся определить
   сезон и/или серии. Раздачи без такой разбивки доступны для ручного скачивания.
 - За одну проверку выполняется не более 5 загрузок (`MAX_GRABS_PER_CHECK` в

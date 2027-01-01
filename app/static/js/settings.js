@@ -1,7 +1,7 @@
 /* СериалХаб — экран «Настройки» */
 
-import { api, esc, icon, setLoading, toast } from "./core.js?v=1.6.4";
-import { on, refreshSettings, refreshStatus, state, updateChrome } from "./store.js?v=1.6.4";
+import { api, esc, icon, setLoading, toast } from "./core.js?v=1.6.5";
+import { on, refreshSettings, refreshStatus, state, updateChrome } from "./store.js?v=1.6.5";
 
 export function registerSettings(register) {
   register("settings", {
@@ -37,6 +37,9 @@ const TEST_SERVICES = [
   { key: "kinopoisk", label: "Проверить Кинопоиск" },
   { key: "rutor", label: "Проверить Rutor" },
   { key: "rutracker", label: "Проверить RuTracker" },
+  { key: "megapeer", label: "Проверить MegaPeer" },
+  { key: "torrentgalaxy", label: "Проверить TorrentGalaxy" },
+  { key: "piratebay", label: "Проверить Pirate Bay" },
   { key: "prowlarr", label: "Проверить Prowlarr" },
   { key: "jellyfin", label: "Проверить Jellyfin" },
 ];
@@ -108,6 +111,9 @@ function asideHtml(status) {
   const meta = status?.metadata || {};
   const prowlarr = status?.prowlarr || {};
   const rutracker = status?.rutracker || {};
+  const megapeer = status?.megapeer || {};
+  const torrentgalaxy = status?.torrentgalaxy || {};
+  const piratebay = status?.piratebay || {};
   const jellyfin = status?.jellyfin || {};
   const monitor = status?.monitor || {};
   const tmdbActive = meta.provider === "tmdb" && tmdb.configured;
@@ -129,6 +135,9 @@ function asideHtml(status) {
         <div class="aside-status-row"><span>Кинопоиск</span><strong>${badge(Boolean(kinopoisk.configured), kinopoiskActive ? "основной" : "ключ задан", "нет ключа")}</strong></div>
         <div class="aside-status-row"><span>Rutor</span><strong>${badge(true, "встроен", "")}</strong></div>
         <div class="aside-status-row"><span>RuTracker</span><strong>${rutracker.configured ? badge(true, "подключён", "") : `<span class="badge">не настроен</span>`}</strong></div>
+        <div class="aside-status-row"><span>MegaPeer</span><strong>${megapeer.configured ? badge(true, "включён", "") : megapeer.enabled === false ? `<span class="badge">выключен</span>` : `<span class="badge">не настроен</span>`}</strong></div>
+        <div class="aside-status-row"><span>TorrentGalaxy</span><strong>${torrentgalaxy.configured ? badge(true, "включён", "") : torrentgalaxy.enabled === false ? `<span class="badge">выключен</span>` : `<span class="badge">не настроен</span>`}</strong></div>
+        <div class="aside-status-row"><span>The Pirate Bay</span><strong>${piratebay.configured ? badge(true, "включён", "") : piratebay.enabled === false ? `<span class="badge">выключен</span>` : `<span class="badge">не настроен</span>`}</strong></div>
         <div class="aside-status-row"><span>Prowlarr</span><strong>${prowlarr.configured ? badge(true, "подключён", "") : `<span class="badge">не настроен</span>`}</strong></div>
         <div class="aside-status-row"><span>Jellyfin</span><strong>${jellyfin.configured ? badge(true, "подключён", "") : `<span class="badge">не настроен</span>`}</strong></div>
         <div class="aside-status-row"><span>Автопроверки</span><strong>${badge(Boolean(monitor.enabled), `каждые ${Number(monitor.interval_minutes || 30)} мин`, "выключены")}</strong></div>
@@ -149,7 +158,8 @@ function asideHtml(status) {
         <div class="aside-tip"><strong>TMDB.</strong> Бесплатный ключ выдаётся в личном кабинете <a class="link" href="https://www.themoviedb.org/settings/api" target="_blank" rel="noopener noreferrer">themoviedb.org → API</a>. Подойдёт ключ v3 или токен v4.</div>
         <div class="aside-tip"><strong>Кинопоиск.</strong> Альтернативный источник метаданных. Поддерживаются два сервиса: <a class="link" href="https://dashboard.poiskkino.dev" target="_blank" rel="noopener noreferrer">Kinopoisk Dev</a> (<code>api.poiskkino.dev</code>) и <a class="link" href="https://kinopoiskapiunofficial.tech" target="_blank" rel="noopener noreferrer">Kinopoisk API Unofficial</a> (<code>kinopoiskapiunofficial.tech</code>). Выберите сервис и вставьте токен от него.</div>
         <div class="aside-tip"><strong>RuTracker.</strong> Необязательный встроенный источник: нужен аккаунт RuTracker (логин и пароль) или Cookie из браузера, если сайт закрыт Cloudflare-проверкой. Magnet-ссылки СериалХаб получает со страницы темы на сервере перед добавлением в qBittorrent.</div>
-        <div class="aside-tip"><strong>Prowlarr.</strong> Необязателен: если он у вас есть, СериалХаб будет искать раздачи и через него, объединяя результаты с Rutor и RuTracker.</div>
+        <div class="aside-tip"><strong>MegaPeer, TorrentGalaxy и The Pirate Bay.</strong> Публичные встроенные источники без регистрации — работают сразу. Для MegaPeer magnet-ссылка берётся со страницы раздачи на сервере, у TorrentGalaxy и Pirate Bay magnet уже есть в результатах поиска. Адреса и зеркала можно изменить в настройках.</div>
+        <div class="aside-tip"><strong>Prowlarr.</strong> Необязателен: если он у вас есть, СериалХаб будет искать раздачи и через него, объединяя результаты с Rutor, RuTracker, MegaPeer, TorrentGalaxy и Pirate Bay.</div>
       </div>
     </section>`;
 }
@@ -273,7 +283,7 @@ async function renderSettings(root) {
             <div class="settings-section-icon" style="background:var(--green-soft);color:var(--green)">${icon("magnet")}</div>
             <div>
               <h2>Источники раздач</h2>
-              <p>Rutor встроен и работает сразу. RuTracker и Prowlarr можно подключить как дополнительные источники.</p>
+              <p>Rutor встроен и работает сразу. MegaPeer, TorrentGalaxy и The Pirate Bay — публичные встроенные источники без регистрации (можно включать и выключать). RuTracker и Prowlarr подключаются как дополнительные.</p>
             </div>
           </div>
           <div class="form-grid">
@@ -284,12 +294,30 @@ async function renderSettings(root) {
             ${textField({ name: "rutracker_username", label: "Логин RuTracker", value: values.rutracker_username, placeholder: "Ваш логин на форуме", hint: "Необязательно, если указан Cookie. Поиск RuTracker доступен только после входа." })}
             ${textField({ name: "rutracker_password", label: "Пароль RuTracker", secret: true, clearable: true, secretSet: rutrackerPasswordSet, placeholder: SECRET_PLACEHOLDERS.rutracker_password, hint: "Пароль от аккаунта RuTracker. Хранится локально и не показывается после сохранения." })}
             ${textField({ name: "rutracker_cookie", label: "Cookie RuTracker", secret: true, clearable: true, secretSet: rutrackerCookieSet, placeholder: SECRET_PLACEHOLDERS.rutracker_cookie, span: true, hint: "Альтернатива логину и паролю, помогает обойти Cloudflare-проверку. Скопируйте заголовок Cookie из браузера после входа на rutracker.org (нужны как минимум <code>bb_session</code> и <code>cf_clearance</code>). Сессия используется только на сервере СериалХаб." })}
+            <div class="field span-2">
+              ${switchField({ name: "megapeer_enabled", label: "MegaPeer", text: "Публичный русский трекер: фильмы и сериалы, мультипликация. Без регистрации; magnet получается со страницы раздачи на сервере.", checked: Boolean(values.megapeer_enabled) })}
+            </div>
+            ${textField({ name: "megapeer_base_url", label: "Основной адрес MegaPeer", value: values.megapeer_base_url, placeholder: "https://megapeer.vip", span: true, hint: "Поиск идёт по разделам «Наши фильмы», «Зарубежные фильмы», «Наши сериалы», «Зарубежные сериалы» и «Мультипликация». Если адрес недоступен, СериалХаб попробует зеркала из списка ниже." })}
+            ${textField({ name: "megapeer_mirrors", label: "Зеркала MegaPeer", value: values.megapeer_mirrors, placeholder: "https://megapeer.vip, https://megapeer.top", span: true, hint: "Дополнительные адреса через запятую. Используются по очереди, если основной адрес не отвечает или возвращает ошибку. MegaPeer ограничивает частоту запросов — поиск выполняется последовательно." })}
+            <div class="field span-2">
+              ${switchField({ name: "torrentgalaxy_enabled", label: "TorrentGalaxy", text: "Публичный трекер с англоязычными и международными раздачами. Magnet-ссылка уже есть в результатах поиска.", checked: Boolean(values.torrentgalaxy_enabled) })}
+            </div>
+            ${textField({ name: "torrentgalaxy_base_url", label: "Основной адрес TorrentGalaxy", value: values.torrentgalaxy_base_url, placeholder: "https://torrentgalaxy.one", span: true, hint: "Поиск идёт по категориям Movies и TV (для мультипликации — по всей выдаче). Если адрес недоступен, СериалХаб попробует зеркала из списка ниже." })}
+            ${textField({ name: "torrentgalaxy_mirrors", label: "Зеркала TorrentGalaxy", value: values.torrentgalaxy_mirrors, placeholder: "https://torrentgalaxy.one, https://torrentgalaxy.online, https://torrentgalaxy.info", span: true, hint: "Дополнительные адреса через запятую. Если основной адрес недоступен или возвращает JS-проверку, поиск автоматически идёт через зеркала." })}
+            <div class="field span-2">
+              ${switchField({ name: "piratebay_enabled", label: "The Pirate Bay", text: "Публичный трекер (JSON API apibay.org): фильмы и сериалы, magnet строится по info-hash раздачи.", checked: Boolean(values.piratebay_enabled) })}
+            </div>
+            ${textField({ name: "piratebay_base_url", label: "Основной адрес Pirate Bay", value: values.piratebay_base_url, placeholder: "https://apibay.org", span: true, hint: "Адрес JSON API apibay.org. Если он недоступен, СериалХаб попробует зеркала из списка ниже." })}
+            ${textField({ name: "piratebay_mirrors", label: "Зеркала Pirate Bay", value: values.piratebay_mirrors, placeholder: "https://apibay.org", span: true, hint: "Дополнительные адреса через запятую. Указывайте только зеркала с совместимым API apibay (<code>/q.php</code>)." })}
             ${textField({ name: "prowlarr_url", label: "Адрес Prowlarr", value: values.prowlarr_url, placeholder: "http://localhost:9696", hint: "Необязательно. Например, http://host.docker.internal:9696 из Docker." })}
             ${textField({ name: "prowlarr_api_key", label: "API-ключ Prowlarr", secret: true, clearable: true, secretSet: prowlarrSet, placeholder: SECRET_PLACEHOLDERS.prowlarr_api_key, hint: "Находится в Prowlarr: Settings → General → API Key." })}
           </div>
           <div style="margin-top:18px;display:flex;gap:14px;flex-wrap:wrap">
             ${testRow("rutor", "Проверить Rutor")}
             ${testRow("rutracker", "Проверить RuTracker")}
+            ${testRow("megapeer", "Проверить MegaPeer")}
+            ${testRow("torrentgalaxy", "Проверить TorrentGalaxy")}
+            ${testRow("piratebay", "Проверить Pirate Bay")}
             ${testRow("prowlarr", "Проверить Prowlarr")}
           </div>
         </section>
@@ -489,11 +517,18 @@ async function renderSettings(root) {
   const validate = () => {
     const data = collect();
     for (const [name, value] of Object.entries(data)) {
-      if (typeof value === "string" && value === "" && ["qbittorrent_url", "rutor_base_url", "rutracker_base_url"].includes(name)) {
-        const labels = { qbittorrent_url: "Укажите адрес WebUI qBittorrent", rutor_base_url: "Укажите адрес Rutor", rutracker_base_url: "Укажите адрес RuTracker" };
+      if (typeof value === "string" && value === "" && ["qbittorrent_url", "rutor_base_url", "rutracker_base_url", "megapeer_base_url", "torrentgalaxy_base_url", "piratebay_base_url"].includes(name)) {
+        const labels = {
+          qbittorrent_url: "Укажите адрес WebUI qBittorrent",
+          rutor_base_url: "Укажите адрес Rutor",
+          rutracker_base_url: "Укажите адрес RuTracker",
+          megapeer_base_url: "Укажите адрес MegaPeer",
+          torrentgalaxy_base_url: "Укажите адрес TorrentGalaxy",
+          piratebay_base_url: "Укажите адрес Pirate Bay",
+        };
         return { field: name, message: labels[name] };
       }
-      if (typeof value === "string" && value !== "" && ["qbittorrent_url", "rutor_base_url", "rutracker_base_url", "prowlarr_url", "kinopoisk_base_url", "jellyfin_url"].includes(name)) {
+      if (typeof value === "string" && value !== "" && ["qbittorrent_url", "rutor_base_url", "rutracker_base_url", "megapeer_base_url", "torrentgalaxy_base_url", "piratebay_base_url", "prowlarr_url", "kinopoisk_base_url", "jellyfin_url"].includes(name)) {
         if (!/^https?:\/\/[^\s/]+/i.test(value)) {
           return { field: name, message: "Адрес должен начинаться с http:// или https:// и содержать домен" };
         }
@@ -594,7 +629,7 @@ async function renderSettings(root) {
           if (toggle) toggle.innerHTML = icon("eye");
         }
       }
-      for (const name of ["qbittorrent_url", "rutor_base_url", "rutor_mirrors", "rutracker_base_url", "rutracker_mirrors", "rutracker_username", "prowlarr_url", "kinopoisk_base_url", "kinopoisk_api", "jellyfin_url", "metadata_provider", "monitor_interval_minutes", "min_seeders_default"]) {
+      for (const name of ["qbittorrent_url", "rutor_base_url", "rutor_mirrors", "rutracker_base_url", "rutracker_mirrors", "rutracker_username", "megapeer_base_url", "megapeer_mirrors", "torrentgalaxy_base_url", "torrentgalaxy_mirrors", "piratebay_base_url", "piratebay_mirrors", "prowlarr_url", "kinopoisk_base_url", "kinopoisk_api", "jellyfin_url", "metadata_provider", "monitor_interval_minutes", "min_seeders_default"]) {
         const el = inputOf(name);
         if (el) el.value = values[name] ?? "";
       }
@@ -646,6 +681,9 @@ async function renderSettings(root) {
       if (password) overrides.rutracker_password = password;
       const cookie = inputOf("rutracker_cookie")?.value.trim();
       if (cookie) overrides.rutracker_cookie = cookie;
+    } else if (service === "megapeer" || service === "torrentgalaxy" || service === "piratebay") {
+      overrides[`${service}_base_url`] = data[`${service}_base_url`];
+      overrides[`${service}_mirrors`] = data[`${service}_mirrors`];
     } else if (service === "prowlarr") {
       overrides.prowlarr_url = data.prowlarr_url;
       const key = inputOf("prowlarr_api_key")?.value.trim();

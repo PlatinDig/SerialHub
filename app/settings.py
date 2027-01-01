@@ -19,11 +19,20 @@ URL_FIELDS = (
     "qbittorrent_url",
     "rutor_base_url",
     "rutracker_base_url",
+    "megapeer_base_url",
+    "torrentgalaxy_base_url",
+    "piratebay_base_url",
     "prowlarr_url",
     "kinopoisk_base_url",
     "jellyfin_url",
 )
-MIRROR_FIELDS = ("rutor_mirrors", "rutracker_mirrors")
+MIRROR_FIELDS = (
+    "rutor_mirrors",
+    "rutracker_mirrors",
+    "megapeer_mirrors",
+    "torrentgalaxy_mirrors",
+    "piratebay_mirrors",
+)
 MAX_MIRRORS = 10
 MAX_RUTOR_MIRRORS = MAX_MIRRORS
 

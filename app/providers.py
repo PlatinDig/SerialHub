@@ -6,8 +6,9 @@ import logging
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
+from html import unescape
 from typing import Any, Iterable
-from urllib.parse import quote, urlencode, urljoin
+from urllib.parse import parse_qs, quote, urlencode, urljoin, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -26,6 +27,11 @@ from .security import is_http_url
 from .settings import SettingsService
 
 logger = logging.getLogger("serialhub.providers")
+
+# Providers that expose only a topic/release page in search results. Their
+# magnet link is resolved server-side right before handing a torrent to
+# qBittorrent (the request always goes to a configured base URL/mirror).
+LAZY_MAGNET_SOURCES = ("rutracker", "megapeer")
 
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
@@ -235,13 +241,15 @@ def release_from_public(payload: dict[str, Any]) -> Release:
         download_url = is_http_url(str(download_url), max_length=2000)
     raw_url = is_http_url(payload.get("url"), max_length=1000)
     if not magnet and not download_url:
-        # RuTracker releases expose only the topic page: the server resolves
-        # the magnet link right before handing the torrent to qBittorrent.
-        if not (
-            source == "rutracker"
-            and raw_url
-            and re.search(r"[?&]t=\d+", str(raw_url))
-        ):
+        # RuTracker and MegaPeer releases expose only the topic page: the
+        # server resolves the magnet link right before handing the torrent
+        # to qBittorrent. Only configured tracker hosts are requested for it.
+        lazy_url = False
+        if raw_url and source == "rutracker":
+            lazy_url = bool(re.search(r"[?&]t=\d+", str(raw_url)))
+        elif raw_url and source == "megapeer":
+            lazy_url = bool(re.search(r"/torrent/\d+(?:/|$)", str(raw_url)))
+        if not lazy_url:
             raise ValueError("У раздачи нет magnet-ссылки или URL для скачивания")
     if magnet:
         magnet = magnet_with_title(str(magnet), title)
@@ -1195,6 +1203,808 @@ class RuTrackerProvider:
 
 
 # ---------------------------------------------------------------------------
+# MegaPeer (public, Russian tracker, lazy magnet resolution)
+# ---------------------------------------------------------------------------
+
+_MEGAPEER_GOOD_MIRRORS: dict[tuple[str, ...], str] = {}
+
+
+def megapeer_category_ids(
+    media_type: str | None = None,
+    category: str | None = None,
+    *,
+    animation: bool = False,
+) -> tuple[int, ...]:
+    """Map catalog filters to MegaPeer category IDs.
+
+    MegaPeer categories used here:
+      79 — Наши фильмы
+      80 — Зарубежные фильмы
+      5  — Наши сериалы
+      6  — Зарубежные сериалы
+      76 — Мультипликация (мультфильмы и мультсериалы)
+
+    MegaPeer does not merge multiple category IDs in one request (``cat=79,80``
+    behaves like a single category), so every group is fetched separately.
+    There is no separate anime section: animation is searched in category 76.
+    """
+    if animation:
+        return (76,)
+    media = media_type if media_type in _MEDIA_TYPES else None
+    cat = category if category in _CATEGORIES else None
+    if cat == "russian":
+        if media == "movie":
+            return (79,)
+        if media == "series":
+            return (5,)
+        return (5, 79)
+    if cat == "foreign":
+        if media == "movie":
+            return (80,)
+        if media == "series":
+            return (6,)
+        return (6, 80)
+    if media == "movie":
+        return (79, 80)
+    if media == "series":
+        return (5, 6)
+    return (5, 6, 79, 80)
+
+
+def _clean_magnet_link(raw: Any) -> str | None:
+    text = str(raw or "").strip().replace("&amp;", "&")
+    if not text.lower().startswith("magnet:?") or any(ord(ch) < 32 for ch in text):
+        return None
+    return text[:4000]
+
+
+def parse_megapeer_html(html: str, base_url: str) -> list[Release]:
+    soup = BeautifulSoup(html, "html.parser")
+    site = base_url.rstrip("/") + "/"
+    releases: list[Release] = []
+    seen: set[str] = set()
+    for row in soup.select("tr.table_fon, tr.table_hl"):
+        title_link = row.select_one('a.url[href*="/torrent/"]') or row.select_one(
+            'a[href*="/torrent/"]'
+        )
+        if title_link is None:
+            continue
+        href = str(title_link.get("href") or "")
+        match = re.search(r"/torrent/(\d+)", href)
+        if not match:
+            continue
+        topic_id = match.group(1)
+        if topic_id in seen:
+            continue
+        title = title_link.get_text(" ", strip=True)[:500]
+        if not title:
+            continue
+        seen.add(topic_id)
+
+        magnet = None
+        magnet_link = row.select_one('a[href^="magnet:"]')
+        if magnet_link is not None:
+            raw_magnet = _clean_magnet_link(magnet_link.get("href"))
+            if raw_magnet:
+                magnet = magnet_with_title(raw_magnet, title)
+
+        download_link = row.select_one('a[href^="/download/"], a[href*="/download/"]')
+        download_url = None
+        if download_link is not None and download_link.get("href"):
+            download_url = is_http_url(
+                urljoin(site, str(download_link.get("href"))), max_length=2000
+            )
+
+        cells = row.find_all("td", recursive=False)
+        date_text = cells[0].get_text(" ", strip=True) if cells else ""
+        size_text = cells[-2].get_text(" ", strip=True) if len(cells) >= 3 else ""
+        seeders_el = row.select_one('font[color="#008000"]')
+        leechers_el = row.select_one('font[color="#8b0000"]')
+        seeders = _first_int(seeders_el.get_text(" ", strip=True) if seeders_el else "")
+        leechers = _first_int(leechers_el.get_text(" ", strip=True) if leechers_el else "")
+
+        topic_url = is_http_url(urljoin(site, href), max_length=1000)
+        if topic_url is None:
+            topic_url = is_http_url(f"{site}torrent/{topic_id}", max_length=1000)
+        releases.append(
+            Release(
+                id=f"megapeer:{topic_id}",
+                source="megapeer",
+                source_label="MegaPeer",
+                title=title,
+                url=topic_url,
+                magnet=magnet,
+                download_url=download_url,
+                info_hash=extract_info_hash(magnet),
+                size_bytes=parse_size_to_bytes(size_text),
+                seeders=seeders,
+                leechers=leechers,
+                published_at=parse_rutor_date(date_text),
+                quality=detect_quality(title),
+                source_type=detect_source_type(title),
+                group=detect_group(title),
+                parsed=parse_release(title),
+            )
+        )
+    return releases
+
+
+def parse_megapeer_topic_magnet(html: str) -> str | None:
+    soup = BeautifulSoup(html, "html.parser")
+    link = soup.select_one('a[href^="magnet:"]')
+    return _clean_magnet_link(link.get("href")) if link is not None else None
+
+
+class MegaPeerProvider:
+    name = "megapeer"
+    label = "MegaPeer"
+
+    def __init__(
+        self,
+        base_url: str,
+        mirrors: Iterable[str] | str | None = None,
+        timeout: float = 20.0,
+    ):
+        self.base_url = str(base_url or "").strip().rstrip("/")
+        self.candidates = _rutor_candidates(self.base_url, mirrors)
+        self.mirrors = self.candidates[1:]
+        self.timeout = timeout
+        self.active_base_url: str | None = None
+        # MegaPeer rate-limits bursts (429), while ProviderManager searches
+        # several titles/queries concurrently. Serialize HTTP requests.
+        self._lock = asyncio.Lock()
+
+    def _ordered_candidates(self, preferred_url: str | None = None) -> list[str]:
+        candidates = list(self.candidates)
+        cache_key = tuple(self.candidates)
+        preferred = preferred_url or _MEGAPEER_GOOD_MIRRORS.get(cache_key)
+        if preferred:
+            for base in list(candidates):
+                if preferred == base or (preferred_url and preferred_url.startswith(base)):
+                    if preferred_url:
+                        preferred = base
+                    candidates.remove(base)
+                    candidates.insert(0, base)
+                    break
+        return candidates
+
+    async def _get(
+        self,
+        http: httpx.AsyncClient,
+        base_url: str,
+        url: str,
+        *,
+        allow_redirects: bool = True,
+    ) -> httpx.Response:
+        headers = {
+            "User-Agent": USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        }
+        current = url
+        response: httpx.Response | None = None
+        for _ in range(4):
+            try:
+                async with self._lock:
+                    response = await http.get(
+                        current,
+                        headers=headers,
+                        timeout=self.timeout,
+                        follow_redirects=False,
+                    )
+            except httpx.TimeoutException as exc:
+                raise ProviderError("MegaPeer не ответил вовремя") from exc
+            except httpx.HTTPError as exc:
+                raise ProviderError(
+                    f"Не удалось подключиться к MegaPeer: {exc.__class__.__name__}"
+                ) from exc
+            if response.is_redirect or response.status_code in {301, 302, 303, 307, 308}:
+                location = str(response.headers.get("location") or "").strip()
+                if not location or not allow_redirects:
+                    return response
+                next_url = urljoin(current, location)
+                if urlparse(next_url).netloc != urlparse(base_url).netloc:
+                    raise ProviderError("MegaPeer перенаправил на неожиданный адрес")
+                current = next_url
+                continue
+            return response
+        return response  # pragma: no cover - defensive for redirect loops
+
+    def _checked_html(self, response: httpx.Response) -> str:
+        html = _decode_rutracker_response(response)
+        cf_header = str(response.headers.get("cf-mitigated") or "").lower()
+        if response.status_code == 403 or cf_header or _is_cloudflare_challenge(html):
+            raise ProviderError(
+                "MegaPeer закрыт Cloudflare-проверкой. Попробуйте другое зеркало "
+                "в настройках или используйте Prowlarr."
+            )
+        if response.status_code == 429:
+            raise ProviderError("MegaPeer ограничил частоту запросов (429). Попробуйте позже.")
+        if response.status_code >= 400:
+            raise ProviderError(f"MegaPeer ответил ошибкой {response.status_code}")
+        return html
+
+    async def _fetch_category(
+        self,
+        http: httpx.AsyncClient,
+        base_url: str,
+        category_id: int,
+        query: str,
+    ) -> list[Release]:
+        encoded = quote(query, safe="", encoding="cp1251", errors="replace")
+        url = f"{base_url}/browse.php?cat={category_id}&search={encoded}"
+        response = await self._get(http, base_url, url, allow_redirects=False)
+        if response.is_redirect or response.status_code in {301, 302, 303, 307, 308}:
+            location = str(response.headers.get("location") or "").strip()
+            if not location:
+                return []
+            target = urljoin(url, location)
+            # MegaPeer redirects to a category-less search when a category has
+            # no matches; following it would return unrelated sections (music,
+            # books, etc.). Treat such redirect as an empty category result.
+            if str(category_id) not in parse_qs(urlparse(target).query).get("cat", []):
+                return []
+            response = await self._get(http, base_url, target, allow_redirects=True)
+        html = self._checked_html(response)
+        return parse_megapeer_html(html, base_url)
+
+    async def search(
+        self,
+        query: str,
+        client: httpx.AsyncClient | None = None,
+        *,
+        media_type: str | None = None,
+        category: str | None = None,
+        animation: bool = False,
+    ) -> list[Release]:
+        query = query.strip()
+        if not query:
+            return []
+        if not self.candidates:
+            raise ProviderError("Не указан адрес MegaPeer")
+        category_ids = megapeer_category_ids(media_type, category, animation=animation)
+        candidates = self._ordered_candidates()
+        cache_key = tuple(self.candidates)
+        owns_client = client is None
+        http = client or httpx.AsyncClient(
+            timeout=self.timeout, follow_redirects=True, headers={"User-Agent": USER_AGENT}
+        )
+        collected: list[Release] = []
+        try:
+            for category_id in category_ids:
+                category_errors: list[tuple[str, ProviderError]] = []
+                for index, base_url in enumerate(candidates):
+                    try:
+                        releases = await self._fetch_category(http, base_url, category_id, query)
+                    except ProviderError as exc:
+                        category_errors.append((base_url, exc))
+                        logger.info("MegaPeer mirror %s failed: %s", base_url, exc)
+                        continue
+                    collected.extend(releases)
+                    self.active_base_url = base_url
+                    if len(self.candidates) > 1:
+                        _MEGAPEER_GOOD_MIRRORS[cache_key] = base_url
+                    if index:
+                        candidates.pop(index)
+                        candidates.insert(0, base_url)
+                    break
+                else:
+                    if collected:
+                        break
+                    if len(category_errors) == 1:
+                        raise category_errors[0][1]
+                    details = "; ".join(f"{url} — {exc}" for url, exc in category_errors)
+                    raise ProviderError(f"MegaPeer недоступен ни на одном зеркале: {details}")
+            return dedupe_releases(collected)
+        finally:
+            if owns_client:
+                await http.aclose()
+
+    async def resolve_magnet(
+        self,
+        topic_url: str,
+        *,
+        title: str | None = None,
+        client: httpx.AsyncClient | None = None,
+    ) -> str:
+        match = re.search(r"/torrent/(\d+)", str(topic_url or ""))
+        if not match:
+            raise ProviderError("Не удалось определить раздачу MegaPeer по ссылке")
+        if not self.candidates:
+            raise ProviderError("Не указан адрес MegaPeer")
+        topic_id = match.group(1)
+        # Never request the host from a client-provided URL: only configured
+        # base/mirror addresses are used (SSRF protection).
+        candidates = self._ordered_candidates(str(topic_url or ""))
+        cache_key = tuple(self.candidates)
+        owns_client = client is None
+        http = client or httpx.AsyncClient(
+            timeout=self.timeout, follow_redirects=True, headers={"User-Agent": USER_AGENT}
+        )
+        errors: list[tuple[str, ProviderError]] = []
+        try:
+            for index, base_url in enumerate(candidates):
+                url = f"{base_url}/torrent/{topic_id}"
+                try:
+                    response = await self._get(http, base_url, url, allow_redirects=True)
+                    html = self._checked_html(response)
+                    magnet = parse_megapeer_topic_magnet(html)
+                    if not magnet:
+                        raise ProviderError("На странице раздачи MegaPeer не найдена magnet-ссылка")
+                except ProviderError as exc:
+                    errors.append((base_url, exc))
+                    logger.info("MegaPeer torrent via %s failed: %s", base_url, exc)
+                    continue
+                self.active_base_url = base_url
+                if len(self.candidates) > 1:
+                    _MEGAPEER_GOOD_MIRRORS[cache_key] = base_url
+                if index:
+                    candidates.pop(index)
+                    candidates.insert(0, base_url)
+                return magnet_with_title(magnet, title) or magnet
+            if len(errors) == 1:
+                raise errors[0][1]
+            details = "; ".join(f"{url} — {exc}" for url, exc in errors)
+            raise ProviderError(f"MegaPeer недоступен ни на одном зеркале: {details}")
+        finally:
+            if owns_client:
+                await http.aclose()
+
+
+# ---------------------------------------------------------------------------
+# TorrentGalaxy (public, magnet links in search results)
+# ---------------------------------------------------------------------------
+
+_TORRENTGALAXY_GOOD_MIRRORS: dict[tuple[str, ...], str] = {}
+_TGX_VIDEO_CATEGORIES = {
+    "movies",
+    "tv",
+    "tv shows",
+    "anime",
+    "documentaries",
+    "docus",
+    "bollywood",
+}
+
+
+def parse_torrentgalaxy_date(text: str | None) -> str | None:
+    if not text:
+        return None
+    clean = re.sub(r"\s+", " ", text).strip()
+    match = re.search(r"(\d{1,2})/(\d{1,2})/(\d{2,4})(?:\s+(\d{1,2}):(\d{2}))?", clean)
+    if not match:
+        return None
+    day, month, year = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    if year < 100:
+        year += 2000
+    try:
+        return date(year, month, day).isoformat()
+    except ValueError:
+        return None
+
+
+def parse_torrentgalaxy_html(html: str, base_url: str) -> list[Release]:
+    soup = BeautifulSoup(html, "html.parser")
+    site = base_url.rstrip("/") + "/"
+    releases: list[Release] = []
+    seen: set[str] = set()
+    for row in soup.select("div.tgxtablerow"):
+        category_link = row.select_one('a[href*="category:"]')
+        if category_link is not None:
+            category_name = category_link.get_text(" ", strip=True).lower()
+            if category_name and category_name not in _TGX_VIDEO_CATEGORIES:
+                continue
+        title_link = row.select_one('a[href^="/post-detail/"][title]') or row.select_one(
+            'a[href^="/post-detail/"]'
+        )
+        if title_link is None:
+            continue
+        href = str(title_link.get("href") or "")
+        title = str(title_link.get("title") or title_link.get_text(" ", strip=True)).strip()[:500]
+        if not title:
+            continue
+        post_match = re.search(r"/post-detail/([^/?#]+)", href)
+        post_id = post_match.group(1) if post_match else ""
+        if post_id and post_id in seen:
+            continue
+
+        magnet_link = row.select_one('a[href^="magnet:"]')
+        magnet = _clean_magnet_link(magnet_link.get("href")) if magnet_link is not None else None
+        if magnet:
+            magnet = magnet_with_title(magnet, title)
+        download_link = row.select_one(
+            'a[href$=".torrent"], a[href*="itorrents.org/torrent/"]'
+        )
+        download_url = None
+        if download_link is not None and download_link.get("href"):
+            download_url = is_http_url(
+                urljoin(site, str(download_link.get("href"))), max_length=2000
+            )
+        if not magnet and not download_url:
+            continue
+        if post_id:
+            seen.add(post_id)
+
+        cells = row.find_all("div", class_="tgxtablecell", recursive=False)
+        size_text = ""
+        if len(cells) > 7:
+            size_text = cells[7].get_text(" ", strip=True)
+        else:
+            size_el = row.select_one("span.badge")
+            size_text = size_el.get_text(" ", strip=True) if size_el else ""
+        seeders, leechers = 0, 0
+        stats_text = cells[10].get_text(" ", strip=True) if len(cells) > 10 else ""
+        match = re.search(r"\[\s*(\d+)\s*/\s*(\d+)\s*\]", stats_text)
+        if not match:
+            stats_el = row.select_one('span[title="Seeders/Leechers"]')
+            match = re.search(
+                r"\[\s*(\d+)\s*/\s*(\d+)\s*\]",
+                stats_el.get_text(" ", strip=True) if stats_el is not None else "",
+            )
+        if match:
+            seeders, leechers = int(match.group(1)), int(match.group(2))
+        date_el = row.select_one("small.added-date")
+        date_text = date_el.get_text(" ", strip=True) if date_el is not None else (
+            cells[11].get_text(" ", strip=True) if len(cells) > 11 else ""
+        )
+        info_hash = extract_info_hash(magnet)
+        release_key = post_id or info_hash or hashlib.sha1(f"{title}|{magnet}".encode()).hexdigest()[:16]
+        url = is_http_url(urljoin(site, href), max_length=1000) if href else None
+        releases.append(
+            Release(
+                id=f"torrentgalaxy:{release_key}",
+                source="torrentgalaxy",
+                source_label="TorrentGalaxy",
+                title=title,
+                url=url,
+                magnet=magnet,
+                download_url=download_url,
+                info_hash=info_hash,
+                size_bytes=parse_size_to_bytes(size_text),
+                seeders=seeders,
+                leechers=leechers,
+                published_at=parse_torrentgalaxy_date(date_text),
+                quality=detect_quality(title),
+                source_type=detect_source_type(title),
+                group=detect_group(title),
+                parsed=parse_release(title),
+            )
+        )
+    return releases
+
+
+class TorrentGalaxyProvider:
+    name = "torrentgalaxy"
+    label = "TorrentGalaxy"
+
+    def __init__(
+        self,
+        base_url: str,
+        mirrors: Iterable[str] | str | None = None,
+        timeout: float = 20.0,
+    ):
+        self.base_url = str(base_url or "").strip().rstrip("/")
+        self.candidates = _rutor_candidates(self.base_url, mirrors)
+        self.mirrors = self.candidates[1:]
+        self.timeout = timeout
+        self.active_base_url: str | None = None
+
+    def _ordered_candidates(self) -> list[str]:
+        candidates = list(self.candidates)
+        remembered = _TORRENTGALAXY_GOOD_MIRRORS.get(tuple(self.candidates))
+        if remembered and remembered in candidates and candidates[0] != remembered:
+            candidates.remove(remembered)
+            candidates.insert(0, remembered)
+        return candidates
+
+    @staticmethod
+    def _search_path(media_type: str | None, animation: bool) -> str:
+        if animation:
+            return "/get-posts/"
+        if media_type == "movie":
+            return "/get-posts/category:Movies/"
+        if media_type == "series":
+            return "/get-posts/category:TV/"
+        return "/get-posts/"
+
+    def _checked_html(self, response: httpx.Response) -> str:
+        html = _decode_rutracker_response(response)
+        if response.status_code == 403 or _is_cloudflare_challenge(html):
+            raise ProviderError(
+                "TorrentGalaxy закрыт Cloudflare/JS-проверкой. Попробуйте другое зеркало "
+                "в настройках или используйте Prowlarr."
+            )
+        if response.status_code == 429:
+            raise ProviderError("TorrentGalaxy ограничил частоту запросов (429). Попробуйте позже.")
+        if response.status_code >= 400:
+            raise ProviderError(f"TorrentGalaxy ответил ошибкой {response.status_code}")
+        low = html.lower()
+        if "tgok" in low and "tgxtablerow" not in low and len(html) < 5000:
+            raise ProviderError(
+                "TorrentGalaxy вернул JS-проверку вместо результатов. Попробуйте другое зеркало."
+            )
+        return html
+
+    async def search(
+        self,
+        query: str,
+        client: httpx.AsyncClient | None = None,
+        *,
+        media_type: str | None = None,
+        category: str | None = None,
+        animation: bool = False,
+    ) -> list[Release]:
+        del category
+        query = query.strip()
+        if not query:
+            return []
+        if not self.candidates:
+            raise ProviderError("Не указан адрес TorrentGalaxy")
+        candidates = self._ordered_candidates()
+        cache_key = tuple(self.candidates)
+        path = self._search_path(media_type, animation)
+        owns_client = client is None
+        http = client or httpx.AsyncClient(
+            timeout=self.timeout, follow_redirects=True, headers={"User-Agent": USER_AGENT}
+        )
+        errors: list[tuple[str, ProviderError]] = []
+        try:
+            for index, base_url in enumerate(candidates):
+                url = f"{base_url}{path}"
+                try:
+                    try:
+                        response = await http.get(
+                            url,
+                            params={"keywords": query, "page": "1"},
+                            headers={
+                                "User-Agent": USER_AGENT,
+                                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                                "Cookie": "tgok=1",
+                            },
+                            timeout=self.timeout,
+                        )
+                    except httpx.TimeoutException as exc:
+                        raise ProviderError("TorrentGalaxy не ответил вовремя") from exc
+                    except httpx.HTTPError as exc:
+                        raise ProviderError(
+                            f"Не удалось подключиться к TorrentGalaxy: {exc.__class__.__name__}"
+                        ) from exc
+                    html = self._checked_html(response)
+                    releases = parse_torrentgalaxy_html(html, base_url)
+                except ProviderError as exc:
+                    errors.append((base_url, exc))
+                    logger.info("TorrentGalaxy mirror %s failed: %s", base_url, exc)
+                    continue
+                self.active_base_url = base_url
+                if len(self.candidates) > 1:
+                    _TORRENTGALAXY_GOOD_MIRRORS[cache_key] = base_url
+                if index:
+                    candidates.pop(index)
+                    candidates.insert(0, base_url)
+                return dedupe_releases(releases)
+            if len(errors) == 1:
+                raise errors[0][1]
+            details = "; ".join(f"{url} — {exc}" for url, exc in errors)
+            raise ProviderError(f"TorrentGalaxy недоступен ни на одном зеркале: {details}")
+        finally:
+            if owns_client:
+                await http.aclose()
+
+
+# ---------------------------------------------------------------------------
+# The Pirate Bay (public JSON API apibay.org)
+# ---------------------------------------------------------------------------
+
+_PIRATEBAY_GOOD_MIRRORS: dict[tuple[str, ...], str] = {}
+_PIRATEBAY_TV_CATEGORIES = {205, 208, 212}
+_PIRATEBAY_MOVIE_CATEGORIES = {201, 202, 207, 209, 210, 211}
+_PIRATEBAY_TRACKERS = (
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://tracker.moeking.me:6969/announce",
+)
+
+
+def _piratebay_magnet(info_hash: str, name: str) -> str:
+    parts = [
+        f"xt=urn:btih:{info_hash}",
+        f"dn={quote(name, safe='')}",
+    ]
+    parts.extend(f"tr={quote(tracker, safe='')}" for tracker in _PIRATEBAY_TRACKERS)
+    return "magnet:?" + "&".join(parts)
+
+
+def parse_piratebay_results(
+    items: Any,
+    base_url: str = "https://apibay.org",
+    *,
+    media_type: str | None = None,
+) -> list[Release]:
+    del base_url
+    if not isinstance(items, list):
+        raise ProviderError("Pirate Bay вернул неожиданный формат ответа")
+    releases: list[Release] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        release_id = str(item.get("id") or "").strip()
+        if not release_id or release_id == "0":
+            continue
+        name = unescape(str(item.get("name") or "")).strip()
+        if not name or name.lower() == "no results returned":
+            continue
+        info_hash = str(item.get("info_hash") or "").strip().lower()
+        if not re.fullmatch(r"[a-z0-9]{32,40}", info_hash):
+            continue
+        try:
+            category = int(str(item.get("category") or "").strip())
+        except (TypeError, ValueError):
+            category = 0
+        if media_type == "movie" and category not in _PIRATEBAY_MOVIE_CATEGORIES:
+            continue
+        if media_type == "series" and category not in _PIRATEBAY_TV_CATEGORIES:
+            continue
+        if media_type not in _MEDIA_TYPES and category not in (
+            _PIRATEBAY_MOVIE_CATEGORIES | _PIRATEBAY_TV_CATEGORIES
+        ):
+            continue
+        try:
+            size_bytes = int(str(item.get("size") or "").strip()) or None
+        except (TypeError, ValueError):
+            size_bytes = None
+        try:
+            seeders = max(0, int(str(item.get("seeders") or "0").strip()))
+        except (TypeError, ValueError):
+            seeders = 0
+        try:
+            leechers = max(0, int(str(item.get("leechers") or "0").strip()))
+        except (TypeError, ValueError):
+            leechers = 0
+        published_at = None
+        try:
+            added = int(str(item.get("added") or "").strip())
+        except (TypeError, ValueError):
+            added = 0
+        if added > 0:
+            try:
+                published_at = datetime.fromtimestamp(added, tz=timezone.utc).isoformat(
+                    timespec="seconds"
+                )
+            except (ValueError, OSError, OverflowError):
+                published_at = None
+        title = name[:500]
+        magnet = magnet_with_title(_piratebay_magnet(info_hash, title), title)
+        releases.append(
+            Release(
+                id=f"piratebay:{release_id}",
+                source="piratebay",
+                source_label="The Pirate Bay",
+                title=title,
+                url=None,
+                magnet=magnet,
+                download_url=None,
+                info_hash=info_hash,
+                size_bytes=size_bytes,
+                seeders=seeders,
+                leechers=leechers,
+                published_at=published_at,
+                quality=detect_quality(title),
+                source_type=detect_source_type(title),
+                group=detect_group(title),
+                parsed=parse_release(title),
+            )
+        )
+    return releases
+
+
+class PirateBayProvider:
+    name = "piratebay"
+    label = "Pirate Bay"
+
+    def __init__(
+        self,
+        base_url: str,
+        mirrors: Iterable[str] | str | None = None,
+        timeout: float = 20.0,
+    ):
+        self.base_url = str(base_url or "").strip().rstrip("/")
+        self.candidates = _rutor_candidates(self.base_url, mirrors)
+        self.mirrors = self.candidates[1:]
+        self.timeout = timeout
+        self.active_base_url: str | None = None
+
+    def _ordered_candidates(self) -> list[str]:
+        candidates = list(self.candidates)
+        remembered = _PIRATEBAY_GOOD_MIRRORS.get(tuple(self.candidates))
+        if remembered and remembered in candidates and candidates[0] != remembered:
+            candidates.remove(remembered)
+            candidates.insert(0, remembered)
+        return candidates
+
+    async def search(
+        self,
+        query: str,
+        client: httpx.AsyncClient | None = None,
+        *,
+        media_type: str | None = None,
+        category: str | None = None,
+        animation: bool = False,
+    ) -> list[Release]:
+        del category, animation
+        query = query.strip()
+        if not query:
+            return []
+        if not self.candidates:
+            raise ProviderError("Не указан адрес Pirate Bay")
+        candidates = self._ordered_candidates()
+        cache_key = tuple(self.candidates)
+        owns_client = client is None
+        http = client or httpx.AsyncClient(
+            timeout=self.timeout, follow_redirects=True, headers={"User-Agent": USER_AGENT}
+        )
+        errors: list[tuple[str, ProviderError]] = []
+        try:
+            for index, base_url in enumerate(candidates):
+                url = f"{base_url}/q.php"
+                try:
+                    try:
+                        response = await http.get(
+                            url,
+                            params={"q": query, "cat": "200"},
+                            headers={
+                                "User-Agent": USER_AGENT,
+                                "Accept": "application/json",
+                            },
+                            timeout=self.timeout,
+                        )
+                    except httpx.TimeoutException as exc:
+                        raise ProviderError("Pirate Bay не ответил вовремя") from exc
+                    except httpx.HTTPError as exc:
+                        raise ProviderError(
+                            f"Не удалось подключиться к Pirate Bay: {exc.__class__.__name__}"
+                        ) from exc
+                    if response.status_code == 403 or _is_cloudflare_challenge(response.text):
+                        raise ProviderError(
+                            "Pirate Bay закрыт Cloudflare-проверкой. Попробуйте другое зеркало "
+                            "в настройках или используйте Prowlarr."
+                        )
+                    if response.status_code == 429:
+                        raise ProviderError(
+                            "Pirate Bay ограничил частоту запросов (429). Попробуйте позже."
+                        )
+                    if response.status_code >= 400:
+                        raise ProviderError(
+                            f"Pirate Bay ответил ошибкой {response.status_code}"
+                        )
+                    try:
+                        payload = response.json()
+                    except ValueError as exc:
+                        raise ProviderError("Pirate Bay вернул не JSON") from exc
+                    releases = parse_piratebay_results(
+                        payload, base_url, media_type=media_type
+                    )
+                except ProviderError as exc:
+                    errors.append((base_url, exc))
+                    logger.info("Pirate Bay mirror %s failed: %s", base_url, exc)
+                    continue
+                self.active_base_url = base_url
+                if len(self.candidates) > 1:
+                    _PIRATEBAY_GOOD_MIRRORS[cache_key] = base_url
+                if index:
+                    candidates.pop(index)
+                    candidates.insert(0, base_url)
+                return dedupe_releases(releases)
+            if len(errors) == 1:
+                raise errors[0][1]
+            details = "; ".join(f"{url} — {exc}" for url, exc in errors)
+            raise ProviderError(f"Pirate Bay недоступен ни на одном зеркале: {details}")
+        finally:
+            if owns_client:
+                await http.aclose()
+
+
+# ---------------------------------------------------------------------------
 # Prowlarr (optional)
 # ---------------------------------------------------------------------------
 
@@ -1355,6 +2165,13 @@ def _dedupe_key(release: Release) -> str:
     return f"id:{release.id}"
 
 
+def _setting_enabled(cfg: dict[str, Any], key: str) -> bool:
+    value = cfg.get(key, True)
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on", "да"}
+    return bool(value)
+
+
 def dedupe_releases(releases: Iterable[Release]) -> list[Release]:
     best: dict[str, Release] = {}
     for release in releases:
@@ -1385,21 +2202,77 @@ class ProviderManager:
             cookie=cookie,
         )
 
+    @staticmethod
+    def _megapeer_provider(cfg: dict[str, Any]) -> MegaPeerProvider | None:
+        if not _setting_enabled(cfg, "megapeer_enabled"):
+            return None
+        base = str(cfg.get("megapeer_base_url") or "").strip()
+        if not base:
+            return None
+        return MegaPeerProvider(base, cfg.get("megapeer_mirrors"))
+
+    @staticmethod
+    def _torrentgalaxy_provider(cfg: dict[str, Any]) -> TorrentGalaxyProvider | None:
+        if not _setting_enabled(cfg, "torrentgalaxy_enabled"):
+            return None
+        base = str(cfg.get("torrentgalaxy_base_url") or "").strip()
+        if not base:
+            return None
+        return TorrentGalaxyProvider(base, cfg.get("torrentgalaxy_mirrors"))
+
+    @staticmethod
+    def _piratebay_provider(cfg: dict[str, Any]) -> PirateBayProvider | None:
+        if not _setting_enabled(cfg, "piratebay_enabled"):
+            return None
+        base = str(cfg.get("piratebay_base_url") or "").strip()
+        if not base:
+            return None
+        return PirateBayProvider(base, cfg.get("piratebay_mirrors"))
+
+    @classmethod
+    def _public_providers(cls, cfg: dict[str, Any]) -> list[tuple[str, Any]]:
+        providers: list[tuple[str, Any]] = [
+            ("rutor", RutorProvider(cfg["rutor_base_url"], cfg.get("rutor_mirrors")))
+        ]
+        rutracker = cls._rutracker_provider(cfg)
+        if rutracker is not None:
+            providers.append(("rutracker", rutracker))
+        for name, factory in (
+            ("megapeer", cls._megapeer_provider),
+            ("torrentgalaxy", cls._torrentgalaxy_provider),
+            ("piratebay", cls._piratebay_provider),
+        ):
+            provider = factory(cfg)
+            if provider is not None:
+                providers.append((name, provider))
+        if cfg.get("prowlarr_url") and cfg.get("prowlarr_api_key"):
+            providers.append(
+                ("prowlarr", ProwlarrProvider(cfg["prowlarr_url"], cfg["prowlarr_api_key"]))
+            )
+        return providers
+
     async def resolve_magnet(
         self,
         release: Release,
         *,
         timeout: float | None = None,
     ) -> str:
-        if release.source != "rutracker":
-            raise ProviderError(f"Источник «{release.source}» не поддерживает получение magnet по ссылке темы")
         cfg = self.settings.effective()
-        provider = self._rutracker_provider(cfg)
-        if provider is None:
-            raise ProviderError("RuTracker не настроен: укажите логин и пароль или Cookie")
+        topic_url = release.url or release.download_url or ""
+        if release.source == "rutracker":
+            provider: Any = self._rutracker_provider(cfg)
+            if provider is None:
+                raise ProviderError("RuTracker не настроен: укажите логин и пароль или Cookie")
+        elif release.source == "megapeer":
+            provider = self._megapeer_provider(cfg)
+            if provider is None:
+                raise ProviderError("MegaPeer отключён или не указан адрес MegaPeer")
+        else:
+            raise ProviderError(
+                f"Источник «{release.source}» не поддерживает получение magnet по ссылке темы"
+            )
         if timeout is not None:
             provider.timeout = timeout
-        topic_url = release.url or release.download_url or ""
         return await provider.resolve_magnet(topic_url, title=release.title)
 
     async def search(
@@ -1429,21 +2302,12 @@ class ProviderManager:
         cfg = self.settings.effective()
         if not cleaned:
             statuses: dict[str, dict[str, Any]] = {
-                "rutor": {"configured": True, "ok": True, "count": 0}
+                name: {"configured": True, "ok": True, "count": 0}
+                for name, _ in self._public_providers(cfg)
             }
-            if cfg.get("prowlarr_url") and cfg.get("prowlarr_api_key"):
-                statuses["prowlarr"] = {"configured": True, "ok": True, "count": 0}
-            if self._rutracker_provider(cfg) is not None:
-                statuses["rutracker"] = {"configured": True, "ok": True, "count": 0}
             return SearchOutcome(providers=statuses)
 
-        rutor = RutorProvider(cfg["rutor_base_url"], cfg.get("rutor_mirrors"))
-        providers: list[tuple[str, Any]] = [("rutor", rutor)]
-        if cfg.get("prowlarr_url") and cfg.get("prowlarr_api_key"):
-            providers.append(("prowlarr", ProwlarrProvider(cfg["prowlarr_url"], cfg["prowlarr_api_key"])))
-        rutracker = self._rutracker_provider(cfg)
-        if rutracker is not None:
-            providers.append(("rutracker", rutracker))
+        providers = self._public_providers(cfg)
 
         outcome = SearchOutcome()
         statuses: dict[str, dict[str, Any]] = {

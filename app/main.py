@@ -31,6 +31,8 @@ from .monitor import (
     SubscriptionNotFoundError,
 )
 from .providers import (
+    MegaPeerProvider,
+    PirateBayProvider,
     ProwlarrProvider,
     ProviderError,
     ProviderManager,
@@ -38,6 +40,7 @@ from .providers import (
     RuTrackerProvider,
     RutorProvider,
     SearchOutcome,
+    TorrentGalaxyProvider,
     format_size,
     infer_media_scope,
     is_animation_metadata,
@@ -67,7 +70,7 @@ from .security import (
     origin_allowed,
     validate_http_url,
 )
-from .settings import SettingsError, SettingsService, normalize_mirror_list
+from .settings import MIRROR_FIELDS, SettingsError, SettingsService, normalize_mirror_list
 from .tmdb import CATEGORIES, MEDIA_TYPES, TMDBClient, TMDBError
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -510,6 +513,33 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
                 "base_url": eff.get("rutracker_base_url"),
                 "mirrors": parse_url_list(eff.get("rutracker_mirrors")),
             },
+            "megapeer": {
+                "configured": bool(
+                    eff.get("megapeer_enabled", True)
+                    and str(eff.get("megapeer_base_url") or "").strip()
+                ),
+                "enabled": bool(eff.get("megapeer_enabled", True)),
+                "base_url": eff.get("megapeer_base_url"),
+                "mirrors": parse_url_list(eff.get("megapeer_mirrors")),
+            },
+            "torrentgalaxy": {
+                "configured": bool(
+                    eff.get("torrentgalaxy_enabled", True)
+                    and str(eff.get("torrentgalaxy_base_url") or "").strip()
+                ),
+                "enabled": bool(eff.get("torrentgalaxy_enabled", True)),
+                "base_url": eff.get("torrentgalaxy_base_url"),
+                "mirrors": parse_url_list(eff.get("torrentgalaxy_mirrors")),
+            },
+            "piratebay": {
+                "configured": bool(
+                    eff.get("piratebay_enabled", True)
+                    and str(eff.get("piratebay_base_url") or "").strip()
+                ),
+                "enabled": bool(eff.get("piratebay_enabled", True)),
+                "base_url": eff.get("piratebay_base_url"),
+                "mirrors": parse_url_list(eff.get("piratebay_mirrors")),
+            },
             "prowlarr": {
                 "configured": bool(eff.get("prowlarr_url") and eff.get("prowlarr_api_key")),
             },
@@ -560,6 +590,9 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
             "rutracker_password",
             "rutracker_cookie",
         },
+        "megapeer": {"megapeer_base_url", "megapeer_mirrors"},
+        "torrentgalaxy": {"torrentgalaxy_base_url", "torrentgalaxy_mirrors"},
+        "piratebay": {"piratebay_base_url", "piratebay_mirrors"},
         "prowlarr": {"prowlarr_url", "prowlarr_api_key"},
         "jellyfin": {"jellyfin_url", "jellyfin_api_key"},
     }
@@ -568,6 +601,9 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
         "kinopoisk_base_url",
         "rutor_base_url",
         "rutracker_base_url",
+        "megapeer_base_url",
+        "torrentgalaxy_base_url",
+        "piratebay_base_url",
         "prowlarr_url",
         "jellyfin_url",
     }
@@ -590,7 +626,7 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
             text = value.strip()
             if len(text) > 4096:
                 raise HTTPException(status_code=422, detail=f"Слишком длинное значение параметра «{key}»")
-            if key in {"rutor_mirrors", "rutracker_mirrors"}:
+            if key in MIRROR_FIELDS:
                 try:
                     text = normalize_mirror_list(text)
                 except ValueError as exc:
@@ -734,6 +770,39 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
                 return {"ok": False, "message": str(exc)}
             except Exception as exc:
                 return {"ok": False, "message": f"Не удалось проверить RuTracker: {exc}"}
+
+        if body.service in {"megapeer", "torrentgalaxy", "piratebay"}:
+            cfg = settings.effective()
+            base = str(overrides.get(f"{body.service}_base_url") or "").strip() or str(
+                cfg.get(f"{body.service}_base_url") or ""
+            )
+            mirrors = (
+                overrides[f"{body.service}_mirrors"]
+                if f"{body.service}_mirrors" in overrides
+                else str(cfg.get(f"{body.service}_mirrors") or "")
+            )
+            if body.service == "megapeer":
+                provider: Any = MegaPeerProvider(base, mirrors, timeout=20.0)
+                label = "MegaPeer"
+            elif body.service == "torrentgalaxy":
+                provider = TorrentGalaxyProvider(base, mirrors, timeout=20.0)
+                label = "TorrentGalaxy"
+            else:
+                provider = PirateBayProvider(base, mirrors, timeout=20.0)
+                label = "Pirate Bay"
+            if not provider.candidates:
+                return {"ok": False, "message": f"Укажите адрес {label}"}
+            try:
+                releases = await provider.search("Мажор", media_type="series", category="russian")
+                active = provider.active_base_url or provider.base_url
+                return {
+                    "ok": True,
+                    "message": f"{label} доступен (зеркало {active}), найдено раздач по запросу «Мажор»: {len(releases)}",
+                }
+            except ProviderError as exc:
+                return {"ok": False, "message": str(exc)}
+            except Exception as exc:
+                return {"ok": False, "message": f"Не удалось проверить {label}: {exc}"}
 
         if body.service == "jellyfin":
             url_override = str(overrides.get("jellyfin_url") or "").strip() or None

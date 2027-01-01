@@ -27,7 +27,7 @@ def manual_payload(release, **extra):
 def test_health_status_and_static(client):
     r = client.get("/api/health")
     assert r.status_code == 200
-    assert r.json() == {"status": "ok", "app": "СериалХаб", "version": "1.6.4"}
+    assert r.json() == {"status": "ok", "app": "СериалХаб", "version": "1.6.5"}
     assert r.headers["x-content-type-options"] == "nosniff"
     assert r.headers["cache-control"] == "no-store"
 
@@ -43,6 +43,28 @@ def test_health_status_and_static(client):
         "configured": True,
         "base_url": "https://rutor.info",
         "mirrors": ["https://rutor.info", "https://rutor.is"],
+    }
+    assert status["megapeer"] == {
+        "configured": True,
+        "enabled": True,
+        "base_url": "https://megapeer.vip",
+        "mirrors": ["https://megapeer.vip", "https://megapeer.top"],
+    }
+    assert status["torrentgalaxy"] == {
+        "configured": True,
+        "enabled": True,
+        "base_url": "https://torrentgalaxy.one",
+        "mirrors": [
+            "https://torrentgalaxy.one",
+            "https://torrentgalaxy.online",
+            "https://torrentgalaxy.info",
+        ],
+    }
+    assert status["piratebay"] == {
+        "configured": True,
+        "enabled": True,
+        "base_url": "https://apibay.org",
+        "mirrors": ["https://apibay.org"],
     }
     assert status["prowlarr"] == {"configured": False}
     assert status["monitor"] == {"enabled": True, "interval_minutes": 30}

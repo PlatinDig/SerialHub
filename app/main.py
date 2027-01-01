@@ -18,6 +18,7 @@ from .config import (
     QUALITY_VALUES,
     SECRET_FIELDS,
     EnvConfig,
+    parse_url_list,
 )
 from .images import ImageCacheError, ImageCacheService
 from .db import Database, utcnow
@@ -65,7 +66,7 @@ from .security import (
     origin_allowed,
     validate_http_url,
 )
-from .settings import SettingsError, SettingsService
+from .settings import SettingsError, SettingsService, normalize_mirror_list
 from .tmdb import CATEGORIES, MEDIA_TYPES, TMDBClient, TMDBError
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -492,7 +493,11 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
                 "provider": _active_provider(),
                 "preferred": _preferred_provider(),
             },
-            "rutor": {"configured": True, "base_url": eff.get("rutor_base_url")},
+            "rutor": {
+                "configured": True,
+                "base_url": eff.get("rutor_base_url"),
+                "mirrors": parse_url_list(eff.get("rutor_mirrors")),
+            },
             "prowlarr": {
                 "configured": bool(eff.get("prowlarr_url") and eff.get("prowlarr_api_key")),
             },
@@ -535,7 +540,7 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
         },
         "tmdb": {"tmdb_api_key"},
         "kinopoisk": {"kinopoisk_api_key", "kinopoisk_base_url", "kinopoisk_api"},
-        "rutor": {"rutor_base_url"},
+        "rutor": {"rutor_base_url", "rutor_mirrors"},
         "prowlarr": {"prowlarr_url", "prowlarr_api_key"},
         "jellyfin": {"jellyfin_url", "jellyfin_api_key"},
     }
@@ -559,6 +564,13 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
             text = value.strip()
             if len(text) > 4096:
                 raise HTTPException(status_code=422, detail=f"Слишком длинное значение параметра «{key}»")
+            if key == "rutor_mirrors":
+                try:
+                    text = normalize_mirror_list(text)
+                except ValueError as exc:
+                    raise HTTPException(status_code=422, detail=f"Параметр «{key}»: {exc}") from exc
+                clean[key] = text
+                continue
             if key in TEST_OVERRIDE_URLS and text:
                 try:
                     text = validate_http_url(text)
@@ -628,12 +640,23 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
                 return {"ok": False, "message": exc.message}
 
         if body.service == "rutor":
+            cfg = settings.effective()
             base = str(overrides.get("rutor_base_url") or "").strip() or str(
-                settings.effective().get("rutor_base_url") or ""
+                cfg.get("rutor_base_url") or ""
             )
+            mirrors = (
+                overrides["rutor_mirrors"]
+                if "rutor_mirrors" in overrides
+                else str(cfg.get("rutor_mirrors") or "")
+            )
+            provider = RutorProvider(base, mirrors, timeout=15.0)
             try:
-                releases = await RutorProvider(base, timeout=15.0).search("Мажор")
-                return {"ok": True, "message": f"Rutor доступен, найдено раздач по запросу «Мажор»: {len(releases)}"}
+                releases = await provider.search("Мажор")
+                active = provider.active_base_url or provider.base_url
+                return {
+                    "ok": True,
+                    "message": f"Rutor доступен (зеркало {active}), найдено раздач по запросу «Мажор»: {len(releases)}",
+                }
             except ProviderError as exc:
                 return {"ok": False, "message": str(exc)}
             except Exception as exc:

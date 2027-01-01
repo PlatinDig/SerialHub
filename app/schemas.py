@@ -70,6 +70,7 @@ class SettingsIn(BaseModel):
     kinopoisk_api: Literal["poiskkino", "kinopoiskapiunofficial"] | None = None
     metadata_provider: Literal["tmdb", "kinopoisk"] | None = None
     rutor_base_url: str | None = Field(default=None, max_length=2048)
+    rutor_mirrors: str | None = Field(default=None, max_length=4096)
     prowlarr_url: str | None = Field(default=None, max_length=2048)
     prowlarr_api_key: str | None = Field(default=None, max_length=4096)
     jellyfin_url: str | None = Field(default=None, max_length=2048)

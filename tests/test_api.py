@@ -27,7 +27,7 @@ def manual_payload(release, **extra):
 def test_health_status_and_static(client):
     r = client.get("/api/health")
     assert r.status_code == 200
-    assert r.json() == {"status": "ok", "app": "СериалХаб", "version": "1.6.2"}
+    assert r.json() == {"status": "ok", "app": "СериалХаб", "version": "1.6.3"}
     assert r.headers["x-content-type-options"] == "nosniff"
     assert r.headers["cache-control"] == "no-store"
 
@@ -39,7 +39,11 @@ def test_health_status_and_static(client):
     assert status["tmdb"] == {"configured": True}
     assert status["kinopoisk"] == {"configured": False}
     assert status["metadata"] == {"provider": "tmdb", "preferred": "tmdb"}
-    assert status["rutor"] == {"configured": True, "base_url": "https://rutor.info"}
+    assert status["rutor"] == {
+        "configured": True,
+        "base_url": "https://rutor.info",
+        "mirrors": ["https://rutor.info", "https://rutor.is"],
+    }
     assert status["prowlarr"] == {"configured": False}
     assert status["monitor"] == {"enabled": True, "interval_minutes": 30}
     assert status["scheduler_enabled"] is False
@@ -243,6 +247,9 @@ def test_settings_mask_secrets_and_persist(client, app):
         {"qbittorrent_url": "localhost:8080"},
         {"qbittorrent_url": ""},
         {"rutor_base_url": "ftp://rutor.info"},
+        {"rutor_mirrors": "https://rutor.info, ftp://bad.test"},
+        {"rutor_mirrors": "https://rutor.info, not-a-url"},
+        {"rutor_mirrors": "https://rutor.info?x=1"},
         {"prowlarr_url": "not a url"},
     ],
 )
@@ -250,6 +257,20 @@ def test_settings_validation(client, patch):
     r = client.put("/api/settings", json=patch)
     assert r.status_code == 422
     assert "detail" in r.json()
+
+
+def test_settings_normalizes_rutor_mirrors(client):
+    r = client.put(
+        "/api/settings",
+        json={"rutor_mirrors": "https://rutor.info/, https://rutor.is\nhttps://rutor.info"},
+    )
+    assert r.status_code == 200
+    assert r.json()["values"]["rutor_mirrors"] == "https://rutor.info, https://rutor.is"
+    assert client.get("/api/settings").json()["values"]["rutor_mirrors"] == "https://rutor.info, https://rutor.is"
+    # Empty list is allowed: only the primary address will be used.
+    r = client.put("/api/settings", json={"rutor_mirrors": ""})
+    assert r.status_code == 200
+    assert r.json()["values"]["rutor_mirrors"] == ""
 
 
 def test_settings_ignores_unknown_fields_and_allows_empty_prowlarr(client, app):
@@ -300,6 +321,19 @@ def test_settings_connection_tests(client, app, fake_qbit, fake_providers, fake_
     r = client.post("/api/settings/test", json={"service": "rutor"})
     assert r.json()["ok"] is True
     assert "1" in r.json()["message"]
+
+    r = client.post(
+        "/api/settings/test",
+        json={
+            "service": "rutor",
+            "overrides": {
+                "rutor_base_url": "https://rutor.org",
+                "rutor_mirrors": "https://rutor.info, https://rutor.is",
+            },
+        },
+    )
+    assert r.json()["ok"] is True
+    assert "Rutor" in r.json()["message"]
 
     r = client.post("/api/settings/test", json={"service": "prowlarr"})
     assert r.json()["ok"] is False

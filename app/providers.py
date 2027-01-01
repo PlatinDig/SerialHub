@@ -12,6 +12,7 @@ from urllib.parse import quote, urljoin
 import httpx
 from bs4 import BeautifulSoup
 
+from .config import parse_url_list
 from .release_parser import (
     QUALITY_LABELS,
     QUALITY_RANK,
@@ -501,13 +502,68 @@ def infer_media_scope(
     return media, category
 
 
+_RUTOR_GOOD_MIRRORS: dict[tuple[str, ...], str] = {}
+
+
+def _rutor_candidates(base_url: str, mirrors: Iterable[str] | str | None = None) -> list[str]:
+    raw_mirrors = parse_url_list(mirrors) if isinstance(mirrors, str) else list(mirrors or ())
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in [base_url, *raw_mirrors]:
+        url = str(item or "").strip().rstrip("/")
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        result.append(url)
+    return result
+
+
 class RutorProvider:
     name = "rutor"
     label = "Rutor"
 
-    def __init__(self, base_url: str, timeout: float = 20.0):
-        self.base_url = base_url.rstrip("/")
+    def __init__(
+        self,
+        base_url: str,
+        mirrors: Iterable[str] | str | None = None,
+        timeout: float = 20.0,
+    ):
+        self.base_url = str(base_url or "").strip().rstrip("/")
+        self.candidates = _rutor_candidates(self.base_url, mirrors)
+        self.mirrors = self.candidates[1:]
         self.timeout = timeout
+        self.active_base_url: str | None = None
+
+    async def _fetch_category(
+        self,
+        http: httpx.AsyncClient,
+        base_url: str,
+        category_id: int,
+        query: str,
+    ) -> list[Release]:
+        url = f"{base_url}/search/0/{category_id}/000/0/{quote(query, safe='')}"
+        try:
+            response = await http.get(
+                url,
+                headers={"User-Agent": USER_AGENT},
+                timeout=self.timeout,
+            )
+        except httpx.TimeoutException as exc:
+            raise ProviderError("Rutor не ответил вовремя") from exc
+        except httpx.HTTPError as exc:
+            raise ProviderError(f"Не удалось подключиться к Rutor: {exc.__class__.__name__}") from exc
+        if response.status_code == 403:
+            raise ProviderError(
+                "Rutor вернул ошибку 403 — вероятно, Cloudflare-проверка. Попробуйте другое зеркало или Prowlarr."
+            )
+        if response.status_code >= 400:
+            raise ProviderError(f"Rutor ответил ошибкой {response.status_code}")
+        html = response.text
+        if _is_cloudflare_challenge(html):
+            raise ProviderError(
+                "Rutor закрыт Cloudflare-проверкой. Укажите рабочее зеркало в настройках или используйте Prowlarr."
+            )
+        return parse_rutor_html(html, base_url)
 
     async def search(
         self,
@@ -521,33 +577,44 @@ class RutorProvider:
         query = query.strip()
         if not query:
             return []
+        if not self.candidates:
+            raise ProviderError("Не указан адрес Rutor")
         category_ids = rutor_category_ids(media_type, category, animation=animation)
+        cache_key = tuple(self.candidates)
+        candidates = list(self.candidates)
+        remembered = _RUTOR_GOOD_MIRRORS.get(cache_key)
+        if remembered and remembered in candidates and candidates[0] != remembered:
+            candidates.remove(remembered)
+            candidates.insert(0, remembered)
         owns_client = client is None
         http = client or httpx.AsyncClient(timeout=self.timeout, follow_redirects=True, headers={"User-Agent": USER_AGENT})
         collected: list[Release] = []
-        last_error: ProviderError | None = None
         try:
             for category_id in category_ids:
-                url = f"{self.base_url}/search/0/{category_id}/000/0/{quote(query, safe='')}"
-                response = await http.get(url, headers={"User-Agent": USER_AGENT})
-                if response.status_code == 403:
-                    last_error = ProviderError("Rutor вернул ошибку 403 — вероятно, Cloudflare-проверка. Попробуйте другой адрес зеркала или Prowlarr.")
+                category_errors: list[tuple[str, ProviderError]] = []
+                for index, base_url in enumerate(candidates):
+                    try:
+                        releases = await self._fetch_category(http, base_url, category_id, query)
+                    except ProviderError as exc:
+                        category_errors.append((base_url, exc))
+                        logger.info("Rutor mirror %s failed: %s", base_url, exc)
+                        continue
+                    collected.extend(releases)
+                    self.active_base_url = base_url
+                    if len(self.candidates) > 1:
+                        _RUTOR_GOOD_MIRRORS[cache_key] = base_url
+                    if index:
+                        candidates.pop(index)
+                        candidates.insert(0, base_url)
                     break
-                if response.status_code >= 400:
-                    last_error = ProviderError(f"Rutor ответил ошибкой {response.status_code}")
-                    break
-                html = response.text
-                if _is_cloudflare_challenge(html):
-                    last_error = ProviderError("Rutor закрыт Cloudflare-проверкой. Укажите рабочее зеркало в настройках или используйте Prowlarr.")
-                    break
-                collected.extend(parse_rutor_html(html, self.base_url))
-            if not collected and last_error is not None:
-                raise last_error
+                else:
+                    if collected:
+                        break
+                    if len(category_errors) == 1:
+                        raise category_errors[0][1]
+                    details = "; ".join(f"{url} — {exc}" for url, exc in category_errors)
+                    raise ProviderError(f"Rutor недоступен ни на одном зеркале: {details}")
             return dedupe_releases(collected)
-        except httpx.TimeoutException as exc:
-            raise ProviderError("Rutor не ответил вовремя") from exc
-        except httpx.HTTPError as exc:
-            raise ProviderError(f"Не удалось подключиться к Rutor: {exc.__class__.__name__}") from exc
         finally:
             if owns_client:
                 await http.aclose()
@@ -756,7 +823,7 @@ class ProviderManager:
             return SearchOutcome(providers={"rutor": {"configured": True, "ok": True, "count": 0}})
 
         cfg = self.settings.effective()
-        rutor = RutorProvider(cfg["rutor_base_url"])
+        rutor = RutorProvider(cfg["rutor_base_url"], cfg.get("rutor_mirrors"))
         providers: list[tuple[str, Any]] = [("rutor", rutor)]
         if cfg.get("prowlarr_url") and cfg.get("prowlarr_api_key"):
             providers.append(("prowlarr", ProwlarrProvider(cfg["prowlarr_url"], cfg["prowlarr_api_key"])))

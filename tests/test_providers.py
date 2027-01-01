@@ -449,6 +449,100 @@ async def test_rutor_provider_errors_and_empty_query():
 
 
 @pytest.mark.asyncio
+async def test_rutor_provider_falls_back_to_mirrors_on_errors():
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.host)
+        host = request.url.host
+        if host == "dead.test":
+            raise httpx.ConnectError("no route", request=request)
+        if host == "blocked.test":
+            return httpx.Response(403, text="Forbidden")
+        if host == "cloudflare.test":
+            return httpx.Response(200, text="<title>Just a moment...</title>")
+        if host == "slow.test":
+            raise httpx.ReadTimeout("timeout", request=request)
+        if host == "broken.test":
+            return httpx.Response(503, text="nope")
+        return httpx.Response(200, text=RUTOR_HTML)
+
+    provider = RutorProvider(
+        "https://dead.test/",
+        [
+            "https://blocked.test",
+            "https://cloudflare.test",
+            "https://slow.test",
+            "https://broken.test",
+            "https://good.test/",
+        ],
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        releases = await provider.search("Мажор", client=client)
+
+    assert [r.id for r in releases] == ["rutor:100", "rutor:200", "rutor:300", "rutor:400"]
+    assert releases[0].url == "https://good.test/torrent/100"
+    assert releases[0].download_url == "https://good.test/download/100"
+    assert provider.active_base_url == "https://good.test"
+    assert seen == [
+        "dead.test",
+        "blocked.test",
+        "cloudflare.test",
+        "slow.test",
+        "broken.test",
+        "good.test",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_rutor_provider_remembers_working_mirror():
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.host)
+        if request.url.host == "sticky-dead.test":
+            raise httpx.ConnectError("no route", request=request)
+        return httpx.Response(200, text=RUTOR_HTML)
+
+    mirrors = ["https://sticky-good.test"]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        await RutorProvider("https://sticky-dead.test", mirrors).search("Мажор", client=client)
+        assert seen == ["sticky-dead.test", "sticky-good.test"]
+        seen.clear()
+        second = RutorProvider("https://sticky-dead.test", mirrors)
+        await second.search("Мажор", client=client)
+        assert seen == ["sticky-good.test"]
+        assert second.active_base_url == "https://sticky-good.test"
+
+
+@pytest.mark.asyncio
+async def test_rutor_provider_reports_all_mirrors_failed_and_dedupes():
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.host)
+        if request.url.host == "fail1.test":
+            return httpx.Response(403, text="Forbidden")
+        return httpx.Response(503, text="nope")
+
+    provider = RutorProvider(
+        "https://fail1.test/",
+        ["https://fail1.test", "https://fail2.test/"],
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(ProviderError) as exc:
+            await provider.search("Мажор", client=client)
+
+    message = str(exc.value)
+    assert "fail1.test" in message
+    assert "fail2.test" in message
+    assert "403" in message
+    assert "503" in message
+    # Duplicate base/mirror URLs are requested only once.
+    assert seen == ["fail1.test", "fail2.test"]
+
+
+@pytest.mark.asyncio
 async def test_prowlarr_provider_search_with_mock_transport():
     seen: list[httpx.Request] = []
 
@@ -604,6 +698,27 @@ async def test_provider_manager_passes_media_scope_to_providers(monkeypatch: pyt
         ("rutor", "Harry Potter", "movie", "foreign"),
         ("prowlarr", "Harry Potter", "movie", "foreign"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_provider_manager_passes_rutor_mirrors(monkeypatch: pytest.MonkeyPatch):
+    seen: list[tuple[str, list[str]]] = []
+
+    async def fake_rutor(self, query, client=None):
+        del query, client
+        seen.append((self.base_url, list(self.mirrors)))
+        return []
+
+    monkeypatch.setattr(RutorProvider, "search", fake_rutor)
+    manager = ProviderManager(
+        _FakeSettings(
+            rutor_base_url="https://base.test/",
+            rutor_mirrors="https://m1.test/, https://m2.test\nhttps://m1.test",
+        )
+    )
+    outcome = await manager.search("Мажор")
+    assert outcome.releases == []
+    assert seen == [("https://base.test", ["https://m1.test", "https://m2.test"])]
 
 
 @pytest.mark.asyncio

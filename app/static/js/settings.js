@@ -1,7 +1,7 @@
 /* СериалХаб — экран «Настройки» */
 
-import { api, esc, icon, setLoading, toast } from "./core.js?v=1.6.2";
-import { on, refreshSettings, refreshStatus, state, updateChrome } from "./store.js?v=1.6.2";
+import { api, esc, icon, setLoading, toast } from "./core.js?v=1.6.3";
+import { on, refreshSettings, refreshStatus, state, updateChrome } from "./store.js?v=1.6.3";
 
 export function registerSettings(register) {
   register("settings", {
@@ -260,7 +260,8 @@ async function renderSettings(root) {
             </div>
           </div>
           <div class="form-grid">
-            ${textField({ name: "rutor_base_url", label: "Адрес Rutor", value: values.rutor_base_url, placeholder: "https://rutor.info", span: true, hint: "Поиск идёт по всем разделам Rutor (сериалы и фильмы). Если домен заблокирован, укажите рабочее зеркало." })}
+            ${textField({ name: "rutor_base_url", label: "Основной адрес Rutor", value: values.rutor_base_url, placeholder: "https://rutor.info", span: true, hint: "Поиск идёт по всем разделам Rutor (сериалы и фильмы). Если адрес недоступен, СериалХаб автоматически попробует зеркала из списка ниже." })}
+            ${textField({ name: "rutor_mirrors", label: "Зеркала Rutor", value: values.rutor_mirrors, placeholder: "https://rutor.info, https://rutor.is", span: true, hint: "Дополнительные адреса через запятую (в переменной окружения можно и с новой строки). Используются по очереди, если основной адрес не отвечает, возвращает ошибку или закрыт Cloudflare-проверкой. Рабочее зеркало запоминается до перезапуска." })}
             ${textField({ name: "prowlarr_url", label: "Адрес Prowlarr", value: values.prowlarr_url, placeholder: "http://localhost:9696", hint: "Необязательно. Например, http://host.docker.internal:9696 из Docker." })}
             ${textField({ name: "prowlarr_api_key", label: "API-ключ Prowlarr", secret: true, clearable: true, secretSet: prowlarrSet, placeholder: SECRET_PLACEHOLDERS.prowlarr_api_key, hint: "Находится в Prowlarr: Settings → General → API Key." })}
           </div>
@@ -473,6 +474,17 @@ async function renderSettings(root) {
           return { field: name, message: "Адрес должен начинаться с http:// или https:// и содержать домен" };
         }
       }
+      if (name === "rutor_mirrors" && typeof value === "string" && value.trim() !== "") {
+        const mirrors = value.split(/[\s,;]+/).map((part) => part.trim()).filter(Boolean);
+        if (mirrors.length > 10) {
+          return { field: name, message: "Можно указать не более 10 зеркал" };
+        }
+        for (const mirror of mirrors) {
+          if (!/^https?:\/\/[^\s/]+/i.test(mirror)) {
+            return { field: name, message: "Каждое зеркало должно начинаться с http:// или https:// и содержать домен" };
+          }
+        }
+      }
       if (name === "monitor_interval_minutes" && (value === "" || !Number.isFinite(value) || value < 5 || value > 1440)) {
         return { field: name, message: "Интервал проверки должен быть числом от 5 до 1440 минут" };
       }
@@ -562,7 +574,7 @@ async function renderSettings(root) {
           if (toggle) toggle.innerHTML = icon("eye");
         }
       }
-      for (const name of ["qbittorrent_url", "rutor_base_url", "prowlarr_url", "kinopoisk_base_url", "kinopoisk_api", "jellyfin_url", "metadata_provider", "monitor_interval_minutes", "min_seeders_default"]) {
+      for (const name of ["qbittorrent_url", "rutor_base_url", "rutor_mirrors", "prowlarr_url", "kinopoisk_base_url", "kinopoisk_api", "jellyfin_url", "metadata_provider", "monitor_interval_minutes", "min_seeders_default"]) {
         const el = inputOf(name);
         if (el) el.value = values[name] ?? "";
       }
@@ -605,6 +617,7 @@ async function renderSettings(root) {
       overrides.kinopoisk_api = data.kinopoisk_api;
     } else if (service === "rutor") {
       overrides.rutor_base_url = data.rutor_base_url;
+      overrides.rutor_mirrors = data.rutor_mirrors;
     } else if (service === "prowlarr") {
       overrides.prowlarr_url = data.prowlarr_url;
       const key = inputOf("prowlarr_api_key")?.value.trim();

@@ -10,15 +10,33 @@ from .config import (
     KINOPOISK_API_VARIANTS,
     METADATA_PROVIDERS,
     SECRET_FIELDS,
+    parse_url_list,
 )
 from .db import Database
 from .security import validate_http_url
 
 URL_FIELDS = ("qbittorrent_url", "rutor_base_url", "prowlarr_url", "kinopoisk_base_url", "jellyfin_url")
+MAX_RUTOR_MIRRORS = 10
 
 
 class SettingsError(ValueError):
     pass
+
+
+def normalize_mirror_list(value: Any, *, max_items: int = MAX_RUTOR_MIRRORS) -> str:
+    """Validate every mirror URL and return a normalized comma-separated list."""
+    items = parse_url_list(value)
+    validated: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        url = validate_http_url(item)
+        if url in seen:
+            continue
+        seen.add(url)
+        validated.append(url)
+    if len(validated) > max_items:
+        raise ValueError(f"можно указать не более {max_items} зеркал")
+    return ", ".join(validated)
 
 
 def _as_bool(value: Any) -> bool:
@@ -104,6 +122,12 @@ class SettingsService:
                 if variant not in KINOPOISK_API_VARIANTS:
                     raise SettingsError(f"Неизвестный сервис API Кинопоиска: {variant}")
                 clean[key] = variant
+                continue
+            if key == "rutor_mirrors":
+                try:
+                    clean[key] = normalize_mirror_list(value)
+                except ValueError as exc:
+                    raise SettingsError(f"Поле «{key}»: {exc}") from exc
                 continue
             if key in INT_FIELDS:
                 low, high = INT_FIELDS[key]

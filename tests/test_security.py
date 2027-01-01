@@ -267,6 +267,9 @@ def test_settings_test_overrides_are_validated(client):
         {"rutor_base_url": "javascript:alert(1)"},
         {"rutor_base_url": "http://user:pass@evil.example"},
         {"rutor_base_url": "http://evil.example?x=1"},
+        {"rutor_mirrors": "https://good.example, javascript:alert(1)"},
+        {"rutor_mirrors": "ftp://evil.example"},
+        {"rutor_mirrors": "https://good.example, http://user:pass@evil.example"},
         {"unknown_field": "x"},
         {"qbittorrent_verify_ssl": "yes"},
     ):
@@ -281,6 +284,8 @@ def test_settings_rejects_unsafe_urls(client):
         {"prowlarr_url": "http://p.local:9696/?x=1"},
         {"qbittorrent_url": "http://q.local:8080/#frag"},
         {"rutor_base_url": "javascript:alert(1)"},
+        {"rutor_mirrors": "https://good.example, http://user:pass@evil.example"},
+        {"rutor_mirrors": "https://good.example, https://evil.example/path?x=1"},
     ):
         r = client.put("/api/settings", json=patch)
         assert r.status_code == 422, patch

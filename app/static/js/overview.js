@@ -13,8 +13,8 @@ import {
   formatSpeed,
   icon,
   relativeTime,
-} from "./core.js?v=1.6.2";
-import { emit, on, refreshStats, refreshSubscriptions, state } from "./store.js?v=1.6.2";
+} from "./core.js?v=1.6.3";
+import { emit, on, refreshStats, refreshSubscriptions, state } from "./store.js?v=1.6.3";
 
 export function registerOverview(register) {
   register("overview", {

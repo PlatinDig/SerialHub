@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 APP_NAME = "СериалХаб"
-APP_VERSION = "1.6.2"
+APP_VERSION = "1.6.3"
 
 QUALITY_VALUES = ("any", "2160p", "1080p", "720p", "sd")
 SECRET_FIELDS = ("qbittorrent_password", "qbittorrent_api_key", "tmdb_api_key", "kinopoisk_api_key", "prowlarr_api_key", "jellyfin_api_key")
@@ -30,6 +31,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "kinopoisk_api": "poiskkino",
     "metadata_provider": "tmdb",
     "rutor_base_url": "https://rutor.info",
+    "rutor_mirrors": "https://rutor.info, https://rutor.is",
     "prowlarr_url": "",
     "prowlarr_api_key": "",
     "jellyfin_url": "",
@@ -41,6 +43,27 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 
 # Settings that live in the environment only and are never written to the DB.
 ENV_ONLY_FIELDS = ("database_path", "scheduler_enabled", "images_cache_path")
+
+
+def parse_url_list(value: Any) -> list[str]:
+    """Split a comma/whitespace/newline separated URL list, keeping order and dropping duplicates."""
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple, set)):
+        parts: list[str] = []
+        for item in value:
+            parts.extend(re.split(r"[,;\s]+", str(item or "")))
+    else:
+        parts = re.split(r"[,;\s]+", str(value))
+    result: list[str] = []
+    seen: set[str] = set()
+    for part in parts:
+        item = part.strip().rstrip("/")
+        if not item or item in seen:
+            continue
+        seen.add(item)
+        result.append(item)
+    return result
 
 
 def _env_bool(value: str | None, default: bool) -> bool:
@@ -72,6 +95,7 @@ class EnvConfig:
             "QBITTORRENT_CATEGORY": ("qbittorrent_category", str),
             "QBITTORRENT_TAGS": ("qbittorrent_tags", str),
             "RUTOR_BASE_URL": ("rutor_base_url", str),
+            "RUTOR_MIRRORS": ("rutor_mirrors", str),
             "TMDB_API_KEY": ("tmdb_api_key", str),
             "KINOPOISK_API_KEY": ("kinopoisk_api_key", str),
             "KINOPOISK_BASE_URL": ("kinopoisk_base_url", str),

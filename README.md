@@ -55,7 +55,7 @@ docker run -d --name serialhub --restart unless-stopped \
   platondig/serialhub:latest
 ```
 
-Теги образа: `1.6.1`, `latest`. Обновление: `docker compose pull && docker compose up -d`
+Теги образа: `1.6.2`, `latest`. Обновление: `docker compose pull && docker compose up -d`
 (или `docker pull platondig/serialhub:latest` и пересоздать контейнер).
 
 Откройте <http://localhost:8088>. База данных хранится в `./data/serialhub.db`,
@@ -205,10 +205,13 @@ cp .env.example .env       # необязательно: настройки мо
   зарубежные фильмы (`1`), зарубежные сериалы (`4`), наши фильмы (`5`), наши
   сериалы (`16`); для карточки фильма/сериала и подписки учитываются тип и страна
   производства, поэтому иностранные раздачи больше не теряются в разделе «Наши
-  сериалы». В прямом поиске раздач можно выбрать тип и категорию вручную, а по
-  умолчанию поиск идёт по всем разделам Rutor. Если зеркало недоступно, проверка
-  подписки получит статус «ошибка» с понятным сообщением; другие источники при этом
-  продолжают работать.
+  сериалы». Для мультфильмов, мультсериалов и аниме поиск автоматически идёт по
+  отдельным разделам Rutor — «Мультипликация» (`7`) и «Аниме» (`10`); признак
+  анимации определяется по жанрам метаданных TMDB/Кинопоиска и сохраняется в
+  подписке. В прямом поиске раздач можно выбрать тип, категорию и фильтр
+  «Мультфильмы и аниме» вручную, а по умолчанию поиск идёт по всем разделам Rutor.
+  Если зеркало недоступно, проверка подписки получит статус «ошибка» с понятным
+  сообщением; другие источники при этом продолжают работать.
 - **Prowlarr** — опционально. Укажите URL (например `http://localhost:9696`) и
   API-ключ (Settings → General → API Key). Для сериалов используется категория TV
   (`5000`), для фильмов — Movies (`2000`), а прямой поиск проверяет обе
@@ -375,8 +378,8 @@ RuTracker не поддерживается как встроенный исто
 | `GET /api/series/search` | Каталог/поиск сериалов и фильмов (`source=tmdb\|kinopoisk`, `media_type=series\|movie`, `category=russian\|foreign\|all`; по умолчанию российские сериалы) |
 | `GET /api/series/{id}?source=...&media_type=...` | Карточка сериала или фильма, сезоны (у фильма пустые), `source`/`source_id`, `tracked_subscription_id` |
 | `GET /api/series/{id}/releases?source=...&media_type=...` | Раздачи для сериала или фильма (с фильтром по названию) |
-| `GET /api/torrents/search` | Прямой поиск раздач (`q`, `media_type=series\|movie`, `category=russian\|foreign\|all`, `season`, `quality`, `min_seeders`) |
-| `GET/POST /api/subscriptions` | Список и создание подписок (`tmdb_id` + `metadata_source` или `kinopoisk_id`, `media_type=series\|movie`; `201` — новая, `200` — добавлена раздача к существующей) |
+| `GET /api/torrents/search` | Прямой поиск раздач (`q`, `media_type=series\|movie`, `category=russian\|foreign\|all`, `animation=true`, `season`, `quality`, `min_seeders`) |
+| `GET/POST /api/subscriptions` | Список и создание подписок (`tmdb_id` + `metadata_source` или `kinopoisk_id`, `media_type=series\|movie`, `is_animation` для ручных подписок; `201` — новая, `200` — добавлена раздача к существующей) |
 | `GET/PATCH/DELETE /api/subscriptions/{id}` | Карточка, изменение (`monitored`, `quality`, `min_seeders`, `seasons`), удаление |
 | `POST /api/subscriptions/{id}/check` | Ручная проверка подписки |
 | `POST /api/subscriptions/{id}/jellyfin` | Обновить библиотеку Jellyfin и применить метаданные к сериалу подписки |

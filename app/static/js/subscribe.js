@@ -11,8 +11,8 @@ import {
   qualityBadge,
   setLoading,
   toast,
-} from "./core.js?v=1.6.1";
-import { emit, refreshSettings, refreshStats, refreshStatus, refreshSubscriptions, state } from "./store.js?v=1.6.1";
+} from "./core.js?v=1.6.2";
+import { emit, refreshSettings, refreshStats, refreshStatus, refreshSubscriptions, state } from "./store.js?v=1.6.2";
 
 const QUALITY_CHOICES = [
   { value: "any", label: "Любое" },
@@ -289,6 +289,7 @@ export async function openSubscribeModal(opts = {}) {
           tmdb_id: hasSeries && seriesSource === "tmdb" ? (series.tmdb_id ?? series.source_id) : null,
           kinopoisk_id: hasSeries && seriesSource === "kinopoisk" ? (series.kinopoisk_id ?? series.source_id) : null,
           media_type: mediaType,
+          is_animation: Boolean(series?.is_animation || opts.animation),
           year: series?.year || null,
           poster_path: series?.poster_path || null,
           search_query: finalTitle,

@@ -16,6 +16,7 @@ from app.providers import (
     extract_info_hash,
     format_size,
     infer_media_scope,
+    is_animation_metadata,
     magnet_with_title,
     parse_prowlarr_results,
     parse_rutor_date,
@@ -358,6 +359,17 @@ def test_rutor_and_prowlarr_category_mapping():
     assert rutor_category_ids("movie", "all") == (1, 5)
     assert rutor_category_ids("series", "all") == (4, 16)
     assert rutor_category_ids(None, None) == (0,)
+    # Cartoons and anime live in their own Rutor sections regardless of country/type.
+    assert rutor_category_ids("movie", "foreign", animation=True) == (7, 10)
+    assert rutor_category_ids("series", "russian", animation=True) == (7, 10)
+    assert rutor_category_ids(None, None, animation=True) == (7, 10)
+    assert is_animation_metadata({"genres": ["Анимация", "Комедия"]}) is True
+    assert is_animation_metadata({"genres": ["Мультфильм"]}) is True
+    assert is_animation_metadata({"genres": [{"name": "Anime"}]}) is True
+    assert is_animation_metadata({"is_animation": True}) is True
+    assert is_animation_metadata({"type": "animated-series"}) is True
+    assert is_animation_metadata({"genres": ["Драма"]}) is False
+    assert is_animation_metadata(None) is False
     assert prowlarr_categories("movie") == "2000"
     assert prowlarr_categories("series") == "5000"
     assert prowlarr_categories(None) == "2000,5000"
@@ -394,6 +406,16 @@ async def test_rutor_provider_scoped_categories_for_foreign_titles():
         assert len(seen) == 2
         assert "/search/0/1/000/0/" in seen[0]
         assert "/search/0/5/000/0/" in seen[1]
+
+        # Cartoons/anime are searched in «Мультипликация» (7) and «Аниме» (10).
+        seen.clear()
+        releases = await provider.search(
+            "Маша и Медведь", client=client, media_type="series", category="russian", animation=True
+        )
+        assert [r.id for r in releases] == ["rutor:100", "rutor:200", "rutor:300", "rutor:400"]
+        assert len(seen) == 2
+        assert "/search/0/7/000/0/" in seen[0]
+        assert "/search/0/10/000/0/" in seen[1]
 
 
 @pytest.mark.asyncio
@@ -581,6 +603,33 @@ async def test_provider_manager_passes_media_scope_to_providers(monkeypatch: pyt
         ("prowlarr", "Гарри Поттер", "movie", "foreign"),
         ("rutor", "Harry Potter", "movie", "foreign"),
         ("prowlarr", "Harry Potter", "movie", "foreign"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_provider_manager_passes_animation_flag_to_providers(monkeypatch: pytest.MonkeyPatch):
+    calls: list[tuple[str, str, bool]] = []
+
+    async def fake_rutor(self, query, client=None, *, media_type=None, category=None, animation=False):
+        del self, client, media_type, category
+        calls.append(("rutor", query, animation))
+        return [_release(21, "Маша и Медведь [S01] (2026) WEB-DL 1080p")]
+
+    async def fake_prowlarr(self, query, client=None, *, media_type=None, category=None, animation=False):
+        del self, client, media_type, category
+        calls.append(("prowlarr", query, animation))
+        return []
+
+    monkeypatch.setattr(RutorProvider, "search", fake_rutor)
+    monkeypatch.setattr(ProwlarrProvider, "search", fake_prowlarr)
+    manager = ProviderManager(_FakeSettings(prowlarr_url="https://p.test", prowlarr_api_key="key"))
+    outcome = await manager.search(
+        "Маша и Медведь", media_type="series", category="russian", animation=True
+    )
+    assert len(outcome.releases) == 1
+    assert calls == [
+        ("rutor", "Маша и Медведь", True),
+        ("prowlarr", "Маша и Медведь", True),
     ]
 
 

@@ -477,6 +477,7 @@ def test_manual_jellyfin_sync_applies_metadata_and_poster(
         "/api/settings",
         json={"jellyfin_url": "http://jellyfin:8096", "jellyfin_api_key": "jf-key"},
     )
+    app.state.fake_tmdb.series[200]["year"] = 2026
     fake_providers.releases = [make_release(1, "Мажор [S02] (2026) WEB-DL 1080p", seeders=20)]
     created = subscribe(client, title="Мажор", tmdb_id=200)
     assert created.status_code == 201

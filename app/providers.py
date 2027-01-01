@@ -377,8 +377,50 @@ def _is_cloudflare_challenge(html: str) -> bool:
 _MEDIA_TYPES = ("series", "movie")
 _CATEGORIES = ("russian", "foreign", "all")
 
+_ANIMATION_GENRE_MARKERS = (
+    "анимац",
+    "мульт",
+    "аниме",
+    "animation",
+    "animated",
+    "anime",
+    "cartoon",
+)
 
-def rutor_category_ids(media_type: str | None = None, category: str | None = None) -> tuple[int, ...]:
+
+def is_animation_metadata(metadata: dict[str, Any] | None) -> bool:
+    """Detect cartoons/anime from a metadata card, details object or subscription metadata."""
+    data = metadata or {}
+    if not isinstance(data, dict):
+        return False
+    if data.get("is_animation") is True or data.get("animation") is True:
+        return True
+    if str(data.get("type") or "").strip().lower() in {"animated-series", "animated_series"}:
+        return True
+    genres: list[Any] = []
+    for key in ("genres", "genre"):
+        value = data.get(key)
+        if isinstance(value, (list, tuple, set)):
+            genres.extend(value)
+        elif value:
+            genres.append(value)
+    for entry in genres:
+        if isinstance(entry, dict):
+            name = entry.get("name") or entry.get("genre") or entry.get("title") or ""
+        else:
+            name = entry
+        low = str(name or "").strip().lower()
+        if low and any(marker in low for marker in _ANIMATION_GENRE_MARKERS):
+            return True
+    return False
+
+
+def rutor_category_ids(
+    media_type: str | None = None,
+    category: str | None = None,
+    *,
+    animation: bool = False,
+) -> tuple[int, ...]:
     """Map the app's catalog filters to Rutor search category IDs.
 
     Rutor categories used here:
@@ -386,8 +428,16 @@ def rutor_category_ids(media_type: str | None = None, category: str | None = Non
       4  — зарубежные сериалы
       5  — наши фильмы
       16 — наши сериалы
+      7  — мультипликация (мультфильмы и мультсериалы)
+      10 — аниме
       0  — любая категория (когда тип/категория не выбраны)
+
+    Cartoons and animated series live in separate Rutor sections regardless of
+    their country, so for animation we search categories 7 and 10 instead of
+    the live-action movie/series sections.
     """
+    if animation:
+        return (7, 10)
     media = media_type if media_type in _MEDIA_TYPES else None
     cat = category if category in _CATEGORIES else None
     if cat is None or cat == "all":
@@ -466,11 +516,12 @@ class RutorProvider:
         *,
         media_type: str | None = None,
         category: str | None = None,
+        animation: bool = False,
     ) -> list[Release]:
         query = query.strip()
         if not query:
             return []
-        category_ids = rutor_category_ids(media_type, category)
+        category_ids = rutor_category_ids(media_type, category, animation=animation)
         owns_client = client is None
         http = client or httpx.AsyncClient(timeout=self.timeout, follow_redirects=True, headers={"User-Agent": USER_AGENT})
         collected: list[Release] = []
@@ -593,11 +644,14 @@ class ProwlarrProvider:
         *,
         media_type: str | None = None,
         category: str | None = None,
+        animation: bool = False,
     ) -> list[Release]:
         query = query.strip()
         if not query:
             return []
-        del category  # Prowlarr categories are type-based only; country is filtered by title.
+        # Prowlarr categories are type-based only; country is filtered by title,
+        # and cartoons/anime stay inside the Movies/TV categories.
+        del category, animation
         url = f"{self.base_url}/api/v1/search"
         params = {
             "query": query,
@@ -681,6 +735,7 @@ class ProviderManager:
         timeout: float | None = None,
         media_type: str | None = None,
         category: str | None = None,
+        animation: bool = False,
     ) -> SearchOutcome:
         if isinstance(queries, str):
             query_list = [queries]
@@ -688,6 +743,7 @@ class ProviderManager:
             query_list = list(queries)
         media_type = media_type if media_type in _MEDIA_TYPES else None
         category = category if category in _CATEGORIES else None
+        animation = bool(animation)
         cleaned: list[str] = []
         seen_queries: set[str] = set()
         for q in query_list:
@@ -730,6 +786,7 @@ class ProviderManager:
                                 client,
                                 media_type=media_type,
                                 category=category,
+                                animation=animation,
                             ),
                         )
                     )
@@ -763,12 +820,15 @@ class ProviderManager:
         *,
         media_type: str | None = None,
         category: str | None = None,
+        animation: bool = False,
     ) -> list[Release]:
         scope: dict[str, Any] = {}
         if media_type is not None:
             scope["media_type"] = media_type
         if category is not None:
             scope["category"] = category
+        if animation:
+            scope["animation"] = True
         try:
             if scope:
                 return await provider.search(query, client=client, **scope)

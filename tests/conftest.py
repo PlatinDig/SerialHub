@@ -184,6 +184,7 @@ class FakeProviders:
         self.raw = False  # when True, mimic a tracker returning every indexed release
         self.calls: list[list[str]] = []
         self.scopes: list[tuple[str | None, str | None]] = []
+        self.animations: list[bool] = []
 
     def sync_search(self, queries: str | list[str]) -> list[Release]:
         names = [queries] if isinstance(queries, str) else list(queries)
@@ -200,11 +201,13 @@ class FakeProviders:
         timeout: float | None = None,
         media_type: str | None = None,
         category: str | None = None,
+        animation: bool = False,
     ) -> SearchOutcome:
         del timeout
         names = [queries] if isinstance(queries, str) else list(queries)
         self.calls.append(names)
         self.scopes.append((media_type, category))
+        self.animations.append(bool(animation))
         if self.mode == "raise":
             raise RuntimeError("boom")
         if self.mode == "unavailable":

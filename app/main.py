@@ -38,6 +38,7 @@ from .providers import (
     SearchOutcome,
     format_size,
     infer_media_scope,
+    is_animation_metadata,
     release_from_public,
 )
 from .qbittorrent import QBittorrentClient, QBittorrentError
@@ -246,6 +247,7 @@ def series_metadata(details: dict[str, Any]) -> dict[str, Any]:
             else False
             if detected_category == "foreign"
             else None,
+            "is_animation": is_animation_metadata(details),
             "backdrop_path": details.get("backdrop_path"),
             "vote_average": details.get("vote_average"),
             "seasons": compact_seasons(details),
@@ -865,10 +867,12 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
                 queries.append(name)
         detail_media_type = details.get("media_type") or media_type
         scope_media_type, scope_category = infer_media_scope(details, detail_media_type)
+        animation = is_animation_metadata(details) or is_animation_metadata(details.get("metadata"))
         outcome = await providers.search(
             queries,
             media_type=scope_media_type,
             category=scope_category,
+            animation=animation,
         )
         relevant = [r for r in outcome.releases if release_matches(r.title, names)]
         relevant_keys = {(r.id, r.info_hash) for r in relevant}
@@ -902,6 +906,7 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
         min_seeders: int = Query(default=0, ge=0, le=10000),
         media_type: str | None = Query(default=None),
         category: str | None = Query(default=None),
+        animation: bool | None = Query(default=None),
     ) -> dict[str, Any]:
         _rate_limit(request, "torrents-search", 30, 60.0)
         query = q.strip()
@@ -922,12 +927,15 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
             search_kwargs["media_type"] = media_type
         if category is not None:
             search_kwargs["category"] = category
+        if animation:
+            search_kwargs["animation"] = True
         outcome = await providers.search(query, **search_kwargs) if search_kwargs else await providers.search(query)
         filtered = _apply_outcome_filters(outcome, season=season, quality=quality, min_seeders=min_seeders)
         return {
             "query": query,
             "media_type": media_type,
             "category": category,
+            "animation": bool(animation),
             **filtered.to_public(),
         }
 
@@ -1007,6 +1015,8 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
             payload["media_type"] = body.media_type
             payload["tmdb_id"] = None
             payload["kinopoisk_id"] = None
+            if body.is_animation:
+                payload["metadata"] = {"is_animation": True}
             if body.media_type == "movie":
                 payload["seasons"] = []
             if release is not None:

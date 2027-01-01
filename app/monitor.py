@@ -11,7 +11,14 @@ from typing import Any
 
 from .config import QUALITY_VALUES
 from .db import Database, utcnow
-from .providers import ProviderManager, Release, format_size, infer_media_scope, magnet_with_title
+from .providers import (
+    ProviderManager,
+    Release,
+    format_size,
+    infer_media_scope,
+    is_animation_metadata,
+    magnet_with_title,
+)
 from .qbittorrent import QBittorrentClient, QBittorrentError, TorrentExistsError
 from .release_parser import (
     add_coverage,
@@ -490,6 +497,10 @@ class MonitorService:
             if value in (None, "", []):
                 continue
             meta[key] = localize_genres(value) if key == "genres" else value
+        if is_animation_metadata(details):
+            meta["is_animation"] = True
+        elif details.get("genres") and "is_animation" in meta:
+            meta["is_animation"] = False
         if is_movie:
             meta["seasons"] = []
         elif seasons:
@@ -1398,12 +1409,14 @@ class MonitorService:
         metadata = sub.get("metadata") or {}
         media_type = sub.get("media_type") or "series"
         scope_media_type, scope_category = infer_media_scope(metadata, media_type)
+        animation = is_animation_metadata(metadata)
 
         try:
             outcome = await self.providers.search(
                 queries,
                 media_type=scope_media_type,
                 category=scope_category,
+                animation=animation,
             )
         except Exception as exc:  # defensive: provider manager is designed not to raise
             logger.exception("Provider search crashed for %s", title)

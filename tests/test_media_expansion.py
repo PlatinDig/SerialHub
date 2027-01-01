@@ -173,6 +173,92 @@ def test_foreign_harry_potter_releases_use_foreign_category(client, app, fake_pr
     assert client.get("/api/torrents/search", params={"q": "Гарри Поттер", "category": "other"}).status_code == 422
 
 
+def test_cartoon_and_anime_releases_use_animation_categories(client, app, fake_providers):
+    tmdb = app.state.fake_tmdb
+    tmdb.movies[520] = build_movie(
+        520,
+        "Головоломка 2",
+        original_language="en",
+        origin_country=("US",),
+        year=2024,
+    )
+    tmdb.movies[520]["genres"] = ["Анимация", "Семейный"]
+    tmdb.series[620] = build_series(620, "Маша и Медведь")
+    tmdb.series[620]["genres"] = ["Мультфильм", "Детский"]
+    tmdb.series[621] = seed_foreign_series(
+        build_series(621, "Атака титанов"), "Атака титанов", language="ja", country="JP"
+    )
+    tmdb.series[621]["genres"] = ["Аниме", "Боевик"]
+
+    fake_providers.raw = True
+    movie_release = make_release(
+        701, "Головоломка 2 / Inside Out 2 (2024) WEB-DL 1080p", seeders=30
+    )
+    russian_release = make_release(
+        702, "Маша и Медведь [S01] (2026) WEB-DL 1080p", seeders=25
+    )
+    anime_release = make_release(
+        703, "Атака титанов / Shingeki no Kyojin [S01] (2013) BDRip 1080p", seeders=20
+    )
+
+    fake_providers.releases = [movie_release]
+    movie = client.get("/api/series/520/releases", params={"media_type": "movie"}).json()
+    assert [item["id"] for item in movie["results"]] == ["rutor:701"]
+    assert fake_providers.scopes[-1] == ("movie", "foreign")
+    assert fake_providers.animations[-1] is True
+
+    fake_providers.releases = [russian_release]
+    series = client.get("/api/series/620/releases", params={"media_type": "series"}).json()
+    assert [item["id"] for item in series["results"]] == ["rutor:702"]
+    assert fake_providers.scopes[-1] == ("series", "russian")
+    assert fake_providers.animations[-1] is True
+
+    fake_providers.releases = [anime_release]
+    anime = client.get("/api/series/621/releases", params={"media_type": "series"}).json()
+    assert [item["id"] for item in anime["results"]] == ["rutor:703"]
+    assert fake_providers.animations[-1] is True
+
+    # Direct torrent search supports the animation filter explicitly.
+    fake_providers.releases = [russian_release]
+    data = client.get(
+        "/api/torrents/search",
+        params={"q": "Маша и Медведь", "animation": "true"},
+    ).json()
+    assert data["animation"] is True
+    assert fake_providers.animations[-1] is True
+    assert data["results"][0]["id"] == "rutor:702"
+
+    # Subscription metadata stores is_animation and subsequent checks search animation categories.
+    fake_providers.releases = [russian_release]
+    r = subscribe(
+        client,
+        title="Маша и Медведь",
+        tmdb_id=620,
+        media_type="series",
+        seasons=[],
+        quality="1080p",
+    )
+    assert r.status_code == 201
+    sub = r.json()["subscription"]
+    assert sub["metadata"]["is_animation"] is True
+    assert fake_providers.animations[-1] is True
+    assert r.json()["check"]["grabbed"][0]["release_id"] == "rutor:702"
+
+    # Manual subscription created from animation-filtered direct search keeps the flag.
+    manual_release = make_release(704, "Ну, погоди! [S01] (2026) WEB-DL 1080p", seeders=10)
+    fake_providers.releases = [manual_release]
+    manual = subscribe(
+        client,
+        title="Ну, погоди!",
+        media_type="series",
+        is_animation=True,
+        seasons=[],
+        release=release_payload(manual_release),
+    )
+    assert manual.status_code == 201
+    assert manual.json()["subscription"]["metadata"]["is_animation"] is True
+
+
 def test_kinopoisk_catalog_movies_and_foreign_titles(client, app):
     enable_kinopoisk(client)
     kp = app.state.fake_kinopoisk

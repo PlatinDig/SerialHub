@@ -20,6 +20,7 @@ from .config import (
     EnvConfig,
     parse_url_list,
 )
+from .cache import ResponseCache
 from .images import ImageCacheError, ImageCacheService
 from .db import Database, utcnow
 from .monitor import (
@@ -307,10 +308,11 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
     run_scheduler = env.scheduler_enabled if start_scheduler is None else start_scheduler
 
     db = Database(env.database_path)
+    cache = ResponseCache(db)
     settings = SettingsService(db, env.defaults)
-    providers = ProviderManager(settings)
-    tmdb = TMDBClient(settings)
-    kinopoisk = KinopoiskClient(settings)
+    providers = ProviderManager(settings, cache=cache)
+    tmdb = TMDBClient(settings, cache=cache)
+    kinopoisk = KinopoiskClient(settings, cache=cache)
     jellyfin = JellyfinClient(settings)
     images = ImageCacheService(env.images_cache_path)
     monitor = MonitorService(db, settings, providers, tmdb, kinopoisk, jellyfin, images=images)
@@ -345,6 +347,7 @@ def create_app(env: EnvConfig | None = None, *, start_scheduler: bool | None = N
     )
     application.state.env = env
     application.state.db = db
+    application.state.cache = cache
     application.state.settings = settings
     application.state.providers = providers
     application.state.tmdb = tmdb

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import logging
 import re
 import time
@@ -9,6 +11,12 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
+from .cache import (
+    DEFAULT_STALE_RETENTION_SECONDS,
+    ResponseCache,
+    cache_ttl_seconds,
+    cached_call,
+)
 from .config import KINOPOISK_API_VARIANTS
 from .localization import compact_seasons, localize_genres
 from .schedule import pick_next_episode
@@ -382,6 +390,7 @@ class KinopoiskClient:
         base_override: str | None = None,
         variant_override: str | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
+        cache: ResponseCache | None = None,
     ):
         self.settings = settings
         self.timeout = timeout
@@ -389,6 +398,8 @@ class KinopoiskClient:
         self.base_override = base_override
         self.variant_override = str(variant_override or "").strip().lower() or None
         self.transport = transport
+        self.cache = cache
+        self._inflight: dict[str, asyncio.Task[Any]] = {}
         self._series_cache: dict[tuple[str, str, int], tuple[float, dict[str, Any]]] = {}
         # Catalog pages are cursor-based in API v1.5, so we keep the cursor
         # chain and fetched pages for the last few queries in memory.
@@ -427,6 +438,14 @@ class KinopoiskClient:
 
     def _is_unofficial(self) -> bool:
         return self._api_variant() == "kinopoiskapiunofficial"
+
+    def _cache_namespace(self) -> str:
+        variant = self._api_variant()
+        base_hash = hashlib.sha256(self._configured_base().encode("utf-8")).hexdigest()[:12]
+        return f"{variant}:{base_hash}"
+
+    def _cache_ttl(self, setting_key: str, default_minutes: int) -> float:
+        return cache_ttl_seconds(self.settings, setting_key, default_minutes)
 
     def _base_url(self) -> str:
         base = self._configured_base()
@@ -611,6 +630,47 @@ class KinopoiskClient:
         return max(1, min(pages, KINOPOISK_MAX_PAGES))
 
     async def browse(
+        self,
+        query: str | None,
+        page: int = 1,
+        sort: str = "popular",
+        media_type: str = "series",
+        category: str = "russian",
+    ) -> dict[str, Any]:
+        media_type = media_type if media_type in MEDIA_TYPES else "series"
+        category = category if category in CATEGORIES else "russian"
+        sort = sort if sort in SORT_MAP else "popular"
+        page = max(1, min(int(page), self._max_pages()))
+        if self.cache is None:
+            return await self._browse_impl(
+                query,
+                page=page,
+                sort=sort,
+                media_type=media_type,
+                category=category,
+            )
+        ttl = self._cache_ttl("catalog_cache_minutes", 30)
+        query_norm = " ".join((query or "").strip().casefold().split())
+        key = (
+            f"kinopoisk:v1:browse:{self._cache_namespace()}:{media_type}:"
+            f"{category}:{sort}:{page}:{query_norm}"
+        )
+        return await cached_call(
+            self.cache,
+            self._inflight,
+            key,
+            ttl,
+            lambda: self._browse_impl(
+                query,
+                page=page,
+                sort=sort,
+                media_type=media_type,
+                category=category,
+            ),
+            stale_seconds=DEFAULT_STALE_RETENTION_SECONDS,
+        )
+
+    async def _browse_impl(
         self,
         query: str | None,
         page: int = 1,
@@ -808,6 +868,29 @@ class KinopoiskClient:
         }
 
     async def get_series(
+        self,
+        kp_id: int,
+        *,
+        use_cache: bool = True,
+        media_type: str = "series",
+    ) -> dict[str, Any]:
+        media_type = media_type if media_type in MEDIA_TYPES else "series"
+        if self.cache is None:
+            return await self._get_series_impl(kp_id, use_cache=use_cache, media_type=media_type)
+        if not use_cache:
+            return await self._get_series_impl(kp_id, use_cache=False, media_type=media_type)
+        ttl = self._cache_ttl("metadata_cache_minutes", 360)
+        key = f"kinopoisk:v1:series:{self._cache_namespace()}:{media_type}:{int(kp_id)}"
+        return await cached_call(
+            self.cache,
+            self._inflight,
+            key,
+            ttl,
+            lambda: self._get_series_impl(kp_id, use_cache=False, media_type=media_type),
+            stale_seconds=DEFAULT_STALE_RETENTION_SECONDS,
+        )
+
+    async def _get_series_impl(
         self,
         kp_id: int,
         *,
@@ -1051,6 +1134,26 @@ class KinopoiskClient:
         Kinopoisk's card endpoint has no ready ``next_episode_to_air`` field, so
         we reload the movie with its seasons (bypassing the local cache).
         """
+        media_type = media_type if media_type in MEDIA_TYPES else "series"
+        if self.cache is None:
+            return await self._refresh_air_info_impl(int(kp_id), media_type=media_type)
+        ttl = self._cache_ttl("metadata_cache_minutes", 360)
+        key = f"kinopoisk:v1:air:{self._cache_namespace()}:{media_type}:{int(kp_id)}"
+        return await cached_call(
+            self.cache,
+            self._inflight,
+            key,
+            ttl,
+            lambda: self._refresh_air_info_impl(int(kp_id), media_type=media_type),
+            stale_seconds=DEFAULT_STALE_RETENTION_SECONDS,
+        )
+
+    async def _refresh_air_info_impl(
+        self,
+        kp_id: int,
+        *,
+        media_type: str = "series",
+    ) -> dict[str, Any] | None:
         details = await self.get_series(int(kp_id), use_cache=False, media_type=media_type)
         if media_type == "movie":
             return {

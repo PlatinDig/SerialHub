@@ -1,6 +1,6 @@
 services:
   serialhub:
-    image: platondig/serialhub:1.6.5
+    image: platondig/serialhub:1.6.6
     build: .
     container_name: serialhub
     restart: unless-stopped
@@ -81,6 +81,10 @@ services:
       # Для Jellyfin на том же хосте: http://host.docker.internal:8096.
       JELLYFIN_URL: "${JELLYFIN_URL:-}"
       JELLYFIN_API_KEY: "${JELLYFIN_API_KEY:-}"
+      # Кэширование запросов к трекерам и метаданным (минуты; 0 — отключить).
+      SEARCH_CACHE_MINUTES: "${SEARCH_CACHE_MINUTES:-60}"
+      METADATA_CACHE_MINUTES: "${METADATA_CACHE_MINUTES:-360}"
+      CATALOG_CACHE_MINUTES: "${CATALOG_CACHE_MINUTES:-30}"
     extra_hosts:
       # Чтобы host.docker.internal работал и на Linux.
       - "host.docker.internal:host-gateway"

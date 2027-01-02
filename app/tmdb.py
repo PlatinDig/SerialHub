@@ -7,6 +7,12 @@ from typing import Any
 
 import httpx
 
+from .cache import (
+    DEFAULT_STALE_RETENTION_SECONDS,
+    ResponseCache,
+    cache_ttl_seconds,
+    cached_call,
+)
 from .localization import localize_genres
 from .schedule import pick_next_episode
 from .settings import SettingsService
@@ -120,11 +126,22 @@ def _matches_category(item: dict[str, Any], category: str) -> bool:
 
 
 class TMDBClient:
-    def __init__(self, settings: SettingsService, timeout: float = 20.0, key_override: str | None = None):
+    def __init__(
+        self,
+        settings: SettingsService,
+        timeout: float = 20.0,
+        key_override: str | None = None,
+        cache: ResponseCache | None = None,
+    ):
         self.settings = settings
         self.timeout = timeout
         self.key_override = key_override
+        self.cache = cache
+        self._inflight: dict[str, asyncio.Task[Any]] = {}
         self._series_cache: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
+
+    def _cache_ttl(self, setting_key: str, default_minutes: int) -> float:
+        return cache_ttl_seconds(self.settings, setting_key, default_minutes)
 
     def _api_key(self) -> str:
         if self.key_override is not None:
@@ -185,6 +202,44 @@ class TMDBClient:
         return {"ok": True, "message": "TMDB доступен, ключ рабочий", "sample": len(data.get("results") or [])}
 
     async def browse(
+        self,
+        query: str | None,
+        page: int = 1,
+        sort: str = "popular",
+        media_type: str = "series",
+        category: str = "russian",
+    ) -> dict[str, Any]:
+        page = max(1, min(int(page), 500))
+        media_type = media_type if media_type in MEDIA_TYPES else "series"
+        category = category if category in CATEGORIES else "russian"
+        sort = sort if sort in (SORT_MAP_MOVIE if media_type == "movie" else SORT_MAP) else "popular"
+        if self.cache is None:
+            return await self._browse_impl(
+                query,
+                page=page,
+                sort=sort,
+                media_type=media_type,
+                category=category,
+            )
+        ttl = self._cache_ttl("catalog_cache_minutes", 30)
+        query_norm = " ".join((query or "").strip().casefold().split())
+        key = f"tmdb:v1:browse:{media_type}:{category}:{sort}:{page}:{query_norm}"
+        return await cached_call(
+            self.cache,
+            self._inflight,
+            key,
+            ttl,
+            lambda: self._browse_impl(
+                query,
+                page=page,
+                sort=sort,
+                media_type=media_type,
+                category=category,
+            ),
+            stale_seconds=DEFAULT_STALE_RETENTION_SECONDS,
+        )
+
+    async def _browse_impl(
         self,
         query: str | None,
         page: int = 1,
@@ -258,6 +313,31 @@ class TMDBClient:
         }
 
     async def get_series(
+        self,
+        tmdb_id: int,
+        *,
+        use_cache: bool = True,
+        media_type: str = "series",
+    ) -> dict[str, Any]:
+        media_type = media_type if media_type in MEDIA_TYPES else "series"
+        if self.cache is None:
+            return await self._get_series_impl(
+                tmdb_id, use_cache=use_cache, media_type=media_type
+            )
+        if not use_cache:
+            return await self._get_series_impl(tmdb_id, use_cache=False, media_type=media_type)
+        ttl = self._cache_ttl("metadata_cache_minutes", 360)
+        key = f"tmdb:v1:series:{media_type}:{int(tmdb_id)}"
+        return await cached_call(
+            self.cache,
+            self._inflight,
+            key,
+            ttl,
+            lambda: self._get_series_impl(tmdb_id, use_cache=False, media_type=media_type),
+            stale_seconds=DEFAULT_STALE_RETENTION_SECONDS,
+        )
+
+    async def _get_series_impl(
         self,
         tmdb_id: int,
         *,
@@ -441,6 +521,23 @@ class TMDBClient:
 
     async def refresh_air_info(self, tmdb_id: int, *, media_type: str = "series") -> dict[str, Any] | None:
         """Lightweight refresh used by the monitor: only /tv/{id} or /movie/{id}."""
+        media_type = media_type if media_type in MEDIA_TYPES else "series"
+        if self.cache is None:
+            return await self._refresh_air_info_impl(tmdb_id, media_type=media_type)
+        ttl = self._cache_ttl("metadata_cache_minutes", 360)
+        key = f"tmdb:v1:air:{media_type}:{int(tmdb_id)}"
+        return await cached_call(
+            self.cache,
+            self._inflight,
+            key,
+            ttl,
+            lambda: self._refresh_air_info_impl(tmdb_id, media_type=media_type),
+            stale_seconds=DEFAULT_STALE_RETENTION_SECONDS,
+        )
+
+    async def _refresh_air_info_impl(
+        self, tmdb_id: int, *, media_type: str = "series"
+    ) -> dict[str, Any] | None:
         if media_type == "movie":
             data = await self._get(f"/movie/{int(tmdb_id)}", not_found_message="Фильм не найден в TMDB.")
             return {

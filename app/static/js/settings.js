@@ -1,7 +1,7 @@
 /* СериалХаб — экран «Настройки» */
 
-import { api, esc, icon, setLoading, toast } from "./core.js?v=1.6.5";
-import { on, refreshSettings, refreshStatus, state, updateChrome } from "./store.js?v=1.6.5";
+import { api, esc, icon, setLoading, toast } from "./core.js?v=1.6.6";
+import { on, refreshSettings, refreshStatus, state, updateChrome } from "./store.js?v=1.6.6";
 
 export function registerSettings(register) {
   register("settings", {
@@ -191,7 +191,7 @@ async function renderSettings(root) {
       <div>
         <div class="eyebrow">Система</div>
         <h1>Настройки</h1>
-        <p>Подключение qBittorrent и Jellyfin, источники метаданных (TMDB и Кинопоиск), источники раздач и расписание мониторинга. Пароли и ключи хранятся локально и не показываются после сохранения.</p>
+        <p>Подключение qBittorrent и Jellyfin, источники метаданных (TMDB и Кинопоиск), источники раздач, расписание мониторинга и кэширование. Пароли и ключи хранятся локально и не показываются после сохранения.</p>
       </div>
     </div>
 
@@ -336,6 +336,21 @@ async function renderSettings(root) {
             </div>
             ${textField({ name: "monitor_interval_minutes", label: "Интервал проверки, минут", value: values.monitor_interval_minutes, type: "number", hint: "От 5 до 1440 минут. Новое значение применяется без перезапуска.", attrs: 'min="5" max="1440" step="1" inputmode="numeric"' })}
             ${textField({ name: "min_seeders_default", label: "Минимум сидеров для новых подписок", value: values.min_seeders_default, type: "number", hint: "От 0 до 1000. Можно изменить отдельно для каждой подписки.", attrs: 'min="0" max="1000" step="1" inputmode="numeric"' })}
+          </div>
+        </section>
+
+        <section class="panel" style="margin-top:18px">
+          <div class="settings-section-head">
+            <div class="settings-section-icon" style="background:var(--green-soft);color:var(--green)">${icon("database")}</div>
+            <div>
+              <h2>Кэширование</h2>
+              <p>Сохранённые ответы трекеров и метаданных уменьшают число внешних запросов и помогают переживать блокировки и временные сбои. При недоступности сервиса используется последняя удачная копия. Значение 0 отключает кэш.</p>
+            </div>
+          </div>
+          <div class="form-grid">
+            ${textField({ name: "search_cache_minutes", label: "Кэш поиска раздач, минут", value: values.search_cache_minutes, type: "number", hint: "От 0 до 1440. Одинаковые запросы к Rutor, RuTracker, MegaPeer, TorrentGalaxy, Pirate Bay и Prowlarr не повторяются до истечения срока. Пустая выдача и ошибки кэшируются короче.", attrs: 'min="0" max="1440" step="1" inputmode="numeric"' })}
+            ${textField({ name: "metadata_cache_minutes", label: "Кэш метаданных и дат выхода, минут", value: values.metadata_cache_minutes, type: "number", hint: "От 0 до 10080. Карточки сериалов/фильмов и обновление дат выхода в мониторинге (TMDB, Кинопоиск) запрашиваются не чаще указанного интервала. Магнит-ссылки тем кэшируются надолго.", attrs: 'min="0" max="10080" step="1" inputmode="numeric"' })}
+            ${textField({ name: "catalog_cache_minutes", label: "Кэш каталога, минут", value: values.catalog_cache_minutes, type: "number", hint: "От 0 до 1440. Страницы каталога и поиска по названию (TMDB, Кинопоиск) сохраняются локально.", attrs: 'min="0" max="1440" step="1" inputmode="numeric"' })}
           </div>
         </section>
 
@@ -549,6 +564,14 @@ async function renderSettings(root) {
       }
       if (name === "min_seeders_default" && (value === "" || !Number.isFinite(value) || value < 0 || value > 1000)) {
         return { field: name, message: "Минимум сидеров должен быть числом от 0 до 1000" };
+      }
+      const cacheLimits = {
+        search_cache_minutes: { min: 0, max: 1440, label: "Кэш поиска раздач" },
+        metadata_cache_minutes: { min: 0, max: 10080, label: "Кэш метаданных" },
+        catalog_cache_minutes: { min: 0, max: 1440, label: "Кэш каталога" },
+      };
+      if (cacheLimits[name] && (value === "" || !Number.isFinite(value) || value < cacheLimits[name].min || value > cacheLimits[name].max)) {
+        return { field: name, message: `${cacheLimits[name].label} должен быть числом от ${cacheLimits[name].min} до ${cacheLimits[name].max} минут` };
       }
     }
     return null;

@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "СериалХаб"
-APP_VERSION = "1.6.5"
+APP_VERSION = "1.6.6"
 
 QUALITY_VALUES = ("any", "2160p", "1080p", "720p", "sd")
 SECRET_FIELDS = (
@@ -29,7 +29,13 @@ BOOL_FIELDS = (
 )
 METADATA_PROVIDERS = ("tmdb", "kinopoisk")
 KINOPOISK_API_VARIANTS = ("poiskkino", "kinopoiskapiunofficial")
-INT_FIELDS = {"monitor_interval_minutes": (5, 1440), "min_seeders_default": (0, 1000)}
+INT_FIELDS = {
+    "monitor_interval_minutes": (5, 1440),
+    "min_seeders_default": (0, 1000),
+    "search_cache_minutes": (0, 1440),
+    "metadata_cache_minutes": (0, 10080),
+    "catalog_cache_minutes": (0, 1440),
+}
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "qbittorrent_url": "http://localhost:8080",
@@ -68,6 +74,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "monitor_enabled": True,
     "monitor_interval_minutes": 30,
     "min_seeders_default": 1,
+    "search_cache_minutes": 60,
+    "metadata_cache_minutes": 360,
+    "catalog_cache_minutes": 30,
 }
 
 # Settings that live in the environment only and are never written to the DB.
@@ -162,11 +171,17 @@ class EnvConfig:
         ):
             if env_key in env:
                 defaults[setting_key] = _env_bool(env.get(env_key), True)
-        if env.get("MONITOR_INTERVAL_MINUTES"):
-            try:
-                defaults["monitor_interval_minutes"] = int(env["MONITOR_INTERVAL_MINUTES"])
-            except ValueError:
-                pass
+        for env_key, setting_key in (
+            ("MONITOR_INTERVAL_MINUTES", "monitor_interval_minutes"),
+            ("SEARCH_CACHE_MINUTES", "search_cache_minutes"),
+            ("METADATA_CACHE_MINUTES", "metadata_cache_minutes"),
+            ("CATALOG_CACHE_MINUTES", "catalog_cache_minutes"),
+        ):
+            if env.get(env_key):
+                try:
+                    defaults[setting_key] = int(env[env_key])
+                except ValueError:
+                    pass
 
         db_path = env.get("DATABASE_PATH", "./data/serialhub.db")
         images_path = env.get("IMAGES_CACHE_PATH", "./data/images")

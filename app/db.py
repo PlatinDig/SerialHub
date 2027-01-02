@@ -142,6 +142,16 @@ class Database:
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS cache_entries (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    expires_at REAL NOT NULL,
+                    stale_until REAL NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_cache_stale ON cache_entries(stale_until);
                 """
             )
             # Lightweight migrations for databases created by older versions.

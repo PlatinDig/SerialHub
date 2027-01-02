@@ -92,6 +92,9 @@ class SettingsIn(BaseModel):
     monitor_enabled: bool | None = None
     monitor_interval_minutes: int | None = None
     min_seeders_default: int | None = None
+    search_cache_minutes: int | None = None
+    metadata_cache_minutes: int | None = None
+    catalog_cache_minutes: int | None = None
     clear_fields: list[str] = Field(default_factory=list, max_length=32)
 
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import re
 from dataclasses import dataclass, field
@@ -13,6 +14,15 @@ from urllib.parse import parse_qs, quote, urlencode, urljoin, urlparse
 import httpx
 from bs4 import BeautifulSoup
 
+from .cache import (
+    DEFAULT_STALE_RETENTION_SECONDS,
+    EMPTY_SEARCH_CACHE_SECONDS,
+    ERROR_CACHE_SECONDS,
+    MAGNET_CACHE_SECONDS,
+    ResponseCache,
+    cache_ttl_seconds,
+    single_flight,
+)
 from .config import parse_url_list
 from .release_parser import (
     QUALITY_LABELS,
@@ -2183,8 +2193,80 @@ def dedupe_releases(releases: Iterable[Release]) -> list[Release]:
 
 
 class ProviderManager:
-    def __init__(self, settings: SettingsService):
+    def __init__(self, settings: SettingsService, cache: ResponseCache | None = None):
         self.settings = settings
+        self.cache = cache
+        self._inflight: dict[str, asyncio.Task[Any]] = {}
+
+    @staticmethod
+    def _provider_fingerprint(name: str, provider: Any) -> str:
+        candidates = list(getattr(provider, "candidates", None) or [])
+        payload: dict[str, Any] = {
+            "name": name,
+            "base": str(getattr(provider, "base_url", "") or ""),
+            "candidates": candidates,
+        }
+        if name == "rutracker":
+            creds = (
+                f"{getattr(provider, 'username', '')}\0"
+                f"{getattr(provider, 'password', '')}\0"
+                f"{getattr(provider, 'override_cookie', '')}"
+            )
+            payload["auth"] = hashlib.sha256(creds.encode("utf-8")).hexdigest()[:16]
+        elif name == "prowlarr":
+            payload["key"] = hashlib.sha256(
+                str(getattr(provider, "api_key", "") or "").encode("utf-8")
+            ).hexdigest()[:16]
+        raw = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+    def _search_cache_key(
+        self,
+        name: str,
+        provider: Any,
+        query: str,
+        *,
+        media_type: str | None,
+        category: str | None,
+        animation: bool,
+    ) -> str:
+        fingerprint = self._provider_fingerprint(name, provider)
+        query_norm = " ".join((query or "").strip().casefold().split())
+        return (
+            f"search:v1:{name}:{fingerprint}:{query_norm}:"
+            f"{media_type or ''}:{category or ''}:{int(bool(animation))}"
+        )
+
+    def _magnet_cache_key(self, release: Release, provider: Any, topic_url: str) -> str:
+        fingerprint = self._provider_fingerprint(release.source, provider)
+        digest = hashlib.sha256(str(topic_url).encode("utf-8")).hexdigest()[:24]
+        return f"magnet:v1:{release.source}:{fingerprint}:{digest}"
+
+    @staticmethod
+    def _decode_provider_cache(value: Any, name: str) -> list[Release]:
+        if not isinstance(value, dict):
+            raise ValueError("corrupted provider cache entry")
+        if value.get("status") == "error":
+            raise ProviderError(str(value.get("message") or f"{name}: ошибка поиска"))
+        releases: list[Release] = []
+        for item in value.get("releases") or []:
+            if not isinstance(item, dict):
+                continue
+            try:
+                releases.append(release_from_public(item))
+            except (ValueError, TypeError):
+                continue
+        return releases
+
+    @staticmethod
+    def _decode_magnet_cache(value: Any, label: str) -> str:
+        if isinstance(value, str):
+            if value.lower().startswith("magnet:"):
+                return value
+            raise ValueError("corrupted magnet cache entry")
+        if isinstance(value, dict) and value.get("status") == "error":
+            raise ProviderError(str(value.get("message") or f"{label}: ошибка получения magnet"))
+        raise ValueError("corrupted magnet cache entry")
 
     @staticmethod
     def _rutracker_provider(cfg: dict[str, Any]) -> RuTrackerProvider | None:
@@ -2273,7 +2355,62 @@ class ProviderManager:
             )
         if timeout is not None:
             provider.timeout = timeout
-        return await provider.resolve_magnet(topic_url, title=release.title)
+        if self.cache is None or not topic_url:
+            return await provider.resolve_magnet(topic_url, title=release.title)
+
+        label = release.source_label or release.source
+        key = self._magnet_cache_key(release, provider, topic_url)
+        entry = self.cache.get_entry(key, ttl_seconds=MAGNET_CACHE_SECONDS)
+        stale_magnet: str | None = None
+        if entry is not None:
+            value, fresh = entry
+            if fresh:
+                try:
+                    return self._decode_magnet_cache(value, label)
+                except ProviderError:
+                    raise
+                except ValueError:
+                    pass
+            elif isinstance(value, str) and value.lower().startswith("magnet:"):
+                stale_magnet = value
+
+        async def _fetch() -> str:
+            try:
+                magnet = await provider.resolve_magnet(topic_url, title=release.title)
+            except Exception as exc:
+                message = str(exc) if isinstance(exc, ProviderError) else f"{label}: {exc.__class__.__name__}"
+                if stale_magnet is not None:
+                    self.cache.set(
+                        key,
+                        stale_magnet,
+                        ERROR_CACHE_SECONDS,
+                        stale_seconds=max(MAGNET_CACHE_SECONDS, ERROR_CACHE_SECONDS),
+                    )
+                    logger.info("Serving cached magnet for %s after refresh failure: %s", label, message)
+                    return stale_magnet
+                self.cache.set(
+                    key,
+                    {"status": "error", "message": message},
+                    ERROR_CACHE_SECONDS,
+                    stale_seconds=ERROR_CACHE_SECONDS,
+                )
+                raise
+            if not isinstance(magnet, str) or not magnet.lower().startswith("magnet:"):
+                raise ProviderError(f"{label}: источник вернул некорректную magnet-ссылку")
+            self.cache.set(
+                key,
+                magnet,
+                MAGNET_CACHE_SECONDS,
+                stale_seconds=MAGNET_CACHE_SECONDS,
+            )
+            return magnet
+
+        try:
+            return await single_flight(self._inflight, key, _fetch)
+        except ProviderError:
+            raise
+        except Exception as exc:
+            raise ProviderError(f"{label}: не удалось получить magnet ({exc.__class__.__name__})") from exc
 
     async def search(
         self,
@@ -2308,6 +2445,12 @@ class ProviderManager:
             return SearchOutcome(providers=statuses)
 
         providers = self._public_providers(cfg)
+        cache = self.cache
+        search_ttl = (
+            cache_ttl_seconds(self.settings, "search_cache_minutes", 60)
+            if cache is not None
+            else 0.0
+        )
 
         outcome = SearchOutcome()
         statuses: dict[str, dict[str, Any]] = {
@@ -2327,11 +2470,13 @@ class ProviderManager:
                     tasks.append(
                         (
                             name,
-                            self._run_provider(
+                            self._run_provider_cached(
                                 name,
                                 provider,
                                 query,
                                 client,
+                                cache=cache,
+                                search_ttl=search_ttl,
                                 media_type=media_type,
                                 category=category,
                                 animation=animation,
@@ -2358,6 +2503,101 @@ class ProviderManager:
             statuses[name]["count"] = sum(1 for r in outcome.releases if r.source == name)
         outcome.providers = statuses
         return outcome
+
+    async def _run_provider_cached(
+        self,
+        name: str,
+        provider: Any,
+        query: str,
+        client: httpx.AsyncClient,
+        *,
+        cache: ResponseCache | None,
+        search_ttl: float,
+        media_type: str | None = None,
+        category: str | None = None,
+        animation: bool = False,
+    ) -> list[Release]:
+        if cache is None or search_ttl <= 0:
+            return await self._run_provider(
+                name,
+                provider,
+                query,
+                client,
+                media_type=media_type,
+                category=category,
+                animation=animation,
+            )
+        key = self._search_cache_key(
+            name,
+            provider,
+            query,
+            media_type=media_type,
+            category=category,
+            animation=animation,
+        )
+        stale_payload: dict[str, Any] | None = None
+        entry = cache.get_entry(key, ttl_seconds=search_ttl)
+        if entry is not None:
+            value, fresh = entry
+            if fresh:
+                try:
+                    return self._decode_provider_cache(value, name)
+                except ProviderError:
+                    raise
+                except ValueError:
+                    stale_payload = None
+            elif isinstance(value, dict) and value.get("status") == "ok":
+                stale_payload = value
+
+        async def _fetch() -> list[Release]:
+            try:
+                releases = await self._run_provider(
+                    name,
+                    provider,
+                    query,
+                    client,
+                    media_type=media_type,
+                    category=category,
+                    animation=animation,
+                )
+            except Exception as exc:
+                message = (
+                    str(exc) if isinstance(exc, ProviderError) else f"{name}: {exc.__class__.__name__}"
+                )
+                if stale_payload is not None:
+                    cache.set(
+                        key,
+                        stale_payload,
+                        min(search_ttl, ERROR_CACHE_SECONDS),
+                        stale_seconds=max(DEFAULT_STALE_RETENTION_SECONDS, search_ttl),
+                    )
+                    logger.warning(
+                        "Provider %s failed for %r, serving cached results: %s",
+                        name,
+                        query,
+                        message,
+                    )
+                    return self._decode_provider_cache(stale_payload, name)
+                cache.set(
+                    key,
+                    {"status": "error", "message": message},
+                    min(search_ttl, ERROR_CACHE_SECONDS),
+                    stale_seconds=ERROR_CACHE_SECONDS,
+                )
+                raise
+            payload = {"status": "ok", "releases": [r.to_public() for r in releases]}
+            ttl = search_ttl
+            if not releases:
+                ttl = min(search_ttl, EMPTY_SEARCH_CACHE_SECONDS)
+            cache.set(
+                key,
+                payload,
+                ttl,
+                stale_seconds=max(DEFAULT_STALE_RETENTION_SECONDS, search_ttl),
+            )
+            return releases
+
+        return await single_flight(self._inflight, key, _fetch)
 
     @staticmethod
     async def _run_provider(
